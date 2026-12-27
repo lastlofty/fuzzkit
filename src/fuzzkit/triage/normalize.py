@@ -1,0 +1,471 @@
+"""Normalize raw fuzzer / sanitizer output into a comparable crash signature."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from fuzzkit.util import sha256_hex
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_PY_FRAME_RE = re.compile(r'^\s*File "(?P<file>[^"]+)", line (?P<line>\d+),? in (?P<func>.+?)\s*$')
+_PY_FRAME_NO_QUOTE_RE = re.compile(r"^\s*File (?P<file>\S+), line (?P<line>\d+) in (?P<func>.+?)\s*$")
+_EXC_LINE_RE = re.compile(r"^(?P<type>[A-Za-z_][\w.]*)(?::\s?(?P<msg>.*))?$")
+_SAN_FRAME_RE = re.compile(
+    r"^\s*#\d+\s+0x[0-9a-fA-F]+\s+(?:in\s+)?(?P<rest>.+?)\s*$"
+)
+_SAN_LOC_RE = re.compile(r"^(?P<file>.+?):(?P<line>\d+)(?::\d+)?$")
+_SUMMARY_SIGNAL_RE = re.compile(r"SUMMARY: libFuzzer: (?P<what>[\w -]+)")
+_SUMMARY_SAN_RE = re.compile(r"SUMMARY: (?P<san>\w*Sanitizer): (?P<what>[\w-]+)")
+_ERROR_SAN_RE = re.compile(r"ERROR: (?P<san>\w*Sanitizer): (?P<what>[\w-]+)")
+_LIBFUZZER_ERROR_RE = re.compile(r"ERROR: libFuzzer: (?P<what>[\w -]+)")
+_UBSAN_RE = re.compile(r"runtime error: (?P<what>.+)$")
+_ASAN_ADDR_RE = re.compile(r"\b0x[0-9a-fA-F]+\b")
+_HEX_RE = re.compile(r"\b[0-9a-fA-F]{8,}\b")
+_NUM_RE = re.compile(r"\b\d+\b")
+
+_SAN_CATEGORIES = {
+    "AddressSanitizer": "sanitizer",
+    "UndefinedBehaviorSanitizer": "sanitizer",
+    "ThreadSanitizer": "sanitizer",
+    "MemorySanitizer": "sanitizer",
+    "LeakSanitizer": "leak",
+    "HWAddressSanitizer": "sanitizer",
+}
+
+_SIGNALS = {
+    "Segmentation fault": "SIGSEGV",
+    "SIGSEGV": "SIGSEGV",
+    "Bus error": "SIGBUS",
+    "SIGBUS": "SIGBUS",
+    "Aborted": "SIGABRT",
+    "SIGABRT": "SIGABRT",
+    "Illegal instruction": "SIGILL",
+    "SIGILL": "SIGILL",
+    "Floating point exception": "SIGFPE",
+    "SIGFPE": "SIGFPE",
+}
+
+_KNOWN_PROJECT_PREFIXES = ("/src/project/", "/opt/project/")
+
+
+@dataclass
+class StackFrame:
+    file: str | None
+    line: int | None
+    function: str | None
+    raw: str = ""
+    is_user: bool = False
+    is_harness: bool = False
+
+    def to_dict(self) -> dict:
+        return {
+            "file": self.file,
+            "line": self.line,
+            "function": self.function,
+            "is_user": self.is_user,
+            "is_harness": self.is_harness,
+        }
+
+
+@dataclass
+class NormalizedCrash:
+    kind: str  # exception | sanitizer | signal | timeout | oom | leak | unknown
+    exception_type: str
+    message: str
+    frames: list[StackFrame] = field(default_factory=list)
+    signature: str = ""
+    stack: str = ""
+    summary: str = ""
+
+    @property
+    def user_frames(self) -> list[StackFrame]:
+        return [f for f in self.frames if f.is_user and not f.is_harness]
+
+    def to_dict(self) -> dict:
+        return {
+            "kind": self.kind,
+            "exception_type": self.exception_type,
+            "message": self.message,
+            "signature": self.signature,
+            "summary": self.summary,
+            "frames": [f.to_dict() for f in self.frames],
+            "stack": self.stack,
+        }
+
+
+def strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
+
+
+def sanitize_message(message: str) -> str:
+    """Hide addresses/numbers that vary between runs of the same bug."""
+    text = message.strip()
+    text = _ASAN_ADDR_RE.sub("0xADDR", text)
+    return text[:500]
+
+
+def _normalize_path(
+    file: str | None, project_root: Path | None
+) -> tuple[str | None, bool, bool]:
+    """Return ``(display_path, is_user, is_harness)`` for a frame file."""
+    if not file:
+        return None, False, False
+    path = file.replace("\\", "/")
+    is_harness = False
+    display = path
+    if path == "/fuzz/harness.py" or path.endswith("/.fuzzkit/harness.py"):
+        return path, False, True
+    prefixes: list[str] = []
+    if project_root is not None:
+        prefixes.append(project_root.resolve().as_posix().rstrip("/") + "/")
+    # Container mount points are stripped even when the host project root is
+    # unknown (e.g. when normalizing output from a cached run).
+    prefixes.extend(_KNOWN_PROJECT_PREFIXES)
+    for prefix in prefixes:
+        if path.startswith(prefix):
+            display = path[len(prefix):]
+            break
+    if display.startswith(".fuzzkit/") or display.startswith("/.fuzzkit/"):
+        is_harness = True
+        display = display.lstrip("/")
+        return display, False, True
+    if display.startswith("/") or display.startswith("../") or "/site-packages/" in display:
+        return display, False, False
+    return display, True, is_harness
+
+
+def _frame_from_python(
+    file: str, line: int, function: str, raw: str, project_root: Path | None
+) -> StackFrame:
+    display, is_user, is_harness = _normalize_path(file, project_root)
+    return StackFrame(display, line, function, raw=raw, is_user=is_user, is_harness=is_harness)
+
+
+def _parse_python_traceback(
+    lines: list[str], project_root: Path | None
+) -> tuple[list[StackFrame], str, str, str] | None:
+    """Return ``(frames, exception_type, message, stack_text)`` of the final traceback."""
+    starts = [
+        i
+        for i, line in enumerate(lines)
+        if line.strip() == "Traceback (most recent call last):"
+    ]
+    best: tuple[list[StackFrame], str, str, str] | None = None
+    for start in starts:
+        frames: list[StackFrame] = []
+        exc_type = ""
+        exc_msg = ""
+        end = start
+        for i in range(start + 1, len(lines)):
+            line = lines[i]
+            m = _PY_FRAME_RE.match(line) or _PY_FRAME_NO_QUOTE_RE.match(line)
+            if m:
+                frames.append(
+                    _frame_from_python(
+                        m.group("file"),
+                        int(m.group("line")),
+                        m.group("func").strip(),
+                        line.strip(),
+                        project_root,
+                    )
+                )
+                end = i
+                continue
+            if not line.strip():
+                if exc_type:
+                    break
+                # blank line inside traceback (rare) - stop if frames seen and next is not frame
+                if frames and i + 1 < len(lines):
+                    nxt = lines[i + 1]
+                    if not (_PY_FRAME_RE.match(nxt) or nxt.startswith((" ", "\t"))):
+                        break
+                continue
+            if line[0] in " \t":
+                end = i  # source snippet / caret line
+                continue
+            em = _EXC_LINE_RE.match(line.strip())
+            if em and exc_type == "" or (em and exc_type and line.strip().startswith(("During handling", "The above exception"))):
+                if exc_type == "":
+                    exc_type = em.group("type")
+                    exc_msg = em.group("msg") or ""
+                    end = i
+                    break
+            if line.strip().startswith(("During handling", "The above exception")):
+                continue
+            break
+        if exc_type:
+            stack = "\n".join(lines[start : end + 1]).rstrip()
+            best = (frames, exc_type, exc_msg, stack)
+    return best
+
+
+def _parse_sanitizer_frames(lines: list[str], project_root: Path | None) -> list[StackFrame]:
+    frames: list[StackFrame] = []
+    for line in lines:
+        m = _SAN_FRAME_RE.match(line)
+        if not m:
+            continue
+        rest = m.group("rest").strip()
+        # Forms: "in func file:line:col", "func file:line", "func", "(module+0x...)"
+        tokens = rest.split()
+        function: str | None = None
+        location: str | None = None
+        if tokens and tokens[0] == "in":
+            tokens = tokens[1:]
+        if not tokens:
+            continue
+        if tokens[0].startswith("(") and tokens[0].endswith(")"):
+            # e.g. (/lib/x.so+0x123)
+            frames.append(
+                StackFrame(tokens[0], None, None, raw=line.strip(), is_user=False)
+            )
+            continue
+        function = tokens[0]
+        # Find the last token that matches path:line[:col] or file:line
+        for token in reversed(tokens[1:]):
+            clean = token.strip("()")
+            lm = _SAN_LOC_RE.match(clean)
+            if lm and ("/" in lm.group("file") or "." in lm.group("file")):
+                location = clean
+                break
+        if location:
+            lm = _SAN_LOC_RE.match(location)
+            assert lm
+            display, is_user, is_harness = _normalize_path(lm.group("file"), project_root)
+            frames.append(
+                StackFrame(
+                    display,
+                    int(lm.group("line")),
+                    function,
+                    raw=line.strip(),
+                    is_user=is_user,
+                    is_harness=is_harness,
+                )
+            )
+        else:
+            frames.append(StackFrame(None, None, function, raw=line.strip()))
+    return frames
+
+
+def _clean_sanitizer_report(lines: list[str]) -> str:
+    kept: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if not kept:
+            if (
+                "ERROR:" in stripped
+                or "runtime error:" in stripped
+                or stripped.startswith("SUMMARY:")
+            ):
+                kept.append(line.rstrip())
+            continue
+        kept.append(line.rstrip())
+        if stripped.startswith("SUMMARY:"):
+            break
+        if len(kept) >= 80:
+            break
+    if not kept:
+        kept = [line.rstrip() for line in lines if line.strip()][:40]
+    return "\n".join(kept)
+
+
+def _make_signature(
+    kind: str,
+    exception_type: str,
+    message: str,
+    frames: list[StackFrame],
+) -> str:
+    if kind in {"timeout", "oom"} or (kind == "leak" and not frames):
+        return kind
+    user = [f for f in frames if f.is_user and not f.is_harness]
+    chosen = user if user else [f for f in frames if not f.is_harness][:2]
+    if chosen:
+        parts = []
+        for f in chosen[:3]:
+            loc = f.file or "?"
+            if f.function:
+                loc += f":{f.function}"
+            if f.line is not None:
+                loc += f":{f.line}"
+            parts.append(loc)
+        return f"{kind}:{exception_type} @ " + " | ".join(parts)
+    digest = sha256_hex(sanitize_message(f"{exception_type}:{message}"))[:8]
+    return f"{kind}:{exception_type}:{digest}"
+
+
+def normalize_output(
+    output: str,
+    *,
+    kind_hint: str | None = None,
+    timed_out: bool = False,
+    project_root: Path | None = None,
+    timeout_seconds: int | None = None,
+) -> NormalizedCrash:
+    """Extract a stable crash signature from raw process output."""
+    text = strip_ansi(output or "")
+    lines = text.splitlines()
+
+    if timed_out or kind_hint == "timeout" or "SUMMARY: libFuzzer: timeout" in text or "ERROR: libFuzzer: timeout" in text:
+        message = "Execution timed out"
+        if timeout_seconds:
+            message = f"Execution timed out after {timeout_seconds}s"
+        frames: list[StackFrame] = []
+        tb = _parse_python_traceback(lines, project_root)
+        if tb:
+            frames = tb[0]
+        crash = NormalizedCrash(
+            kind="timeout",
+            exception_type="Timeout",
+            message=message,
+            frames=frames,
+            stack="\n".join(line for line in lines[-10:] if line.strip()),
+            summary=f"Timeout: {message}",
+        )
+        crash.signature = _make_signature(crash.kind, crash.exception_type, message, frames)
+        return crash
+
+    if kind_hint == "oom" or "libFuzzer: out-of-memory" in text:
+        crash = NormalizedCrash(
+            kind="oom",
+            exception_type="OutOfMemory",
+            message="Allocation limit exceeded",
+            stack="\n".join(line for line in lines[-5:] if line.strip()),
+            summary="OutOfMemory: allocation limit exceeded",
+        )
+        crash.signature = _make_signature(crash.kind, crash.exception_type, crash.message, [])
+        return crash
+
+    # ---- Sanitizers (ASan / UBSan / LSan / TSan / MSan) ----
+    san_match = _ERROR_SAN_RE.search(text) or _SUMMARY_SAN_RE.search(text)
+    ubsan_match = _UBSAN_RE.search(text)
+    if san_match or ubsan_match:
+        if san_match:
+            san_name = san_match.group("san")
+            what = san_match.group("what")
+        else:
+            san_name = "UndefinedBehaviorSanitizer"
+            what = ubsan_match.group("what").strip()  # type: ignore[union-attr]
+        what = sanitize_message(what)
+        kind = _SAN_CATEGORIES.get(san_name, "sanitizer")
+        frames = _parse_sanitizer_frames(lines, project_root)
+        # Prefer an explicit SUMMARY line for the error category if available
+        summ = _SUMMARY_SAN_RE.search(text)
+        if summ and summ.group("san") == san_name:
+            what = sanitize_message(summ.group("what"))
+        stack = _clean_sanitizer_report(lines)
+        exc_type = f"{san_name}: {what}" if what else san_name
+        crash = NormalizedCrash(
+            kind=kind,
+            exception_type=exc_type,
+            message=what,
+            frames=frames,
+            stack=stack,
+            summary=exc_type,
+        )
+        crash.signature = _make_signature(kind, exc_type, what, frames)
+        return crash
+
+    # ---- Python exceptions ----
+    tb = _parse_python_traceback(lines, project_root)
+    if tb is not None:
+        frames, exc_type, exc_msg, stack = tb
+        msg = sanitize_message(exc_msg)
+        short_type = exc_type.rsplit(".", 1)[-1]
+        crash = NormalizedCrash(
+            kind="exception",
+            exception_type=exc_type,
+            message=msg,
+            frames=frames,
+            stack=stack,
+            summary=f"{exc_type}: {msg}" if msg else exc_type,
+        )
+        crash.signature = _make_signature(crash.kind, exc_type, msg, frames)
+        # Keep the unqualified type in dedupe-relevant part too (module path may move)
+        _ = short_type
+        return crash
+
+    # ---- Fatal Python errors / signals ----
+    fatal_sig: str | None = None
+    for line in lines:
+        if "Fatal Python error:" in line:
+            for needle, sig in _SIGNALS.items():
+                if needle in line:
+                    fatal_sig = sig
+                    break
+        elif fatal_sig is None:
+            for needle, sig in _SIGNALS.items():
+                if line.strip() == needle or line.strip().startswith(needle + " "):
+                    fatal_sig = sig
+                    break
+    summary_signal = _SUMMARY_SIGNAL_RE.search(text)
+    deadly = "deadly signal" in text or "Segmentation fault" in text or "SIGSEGV" in text
+    if fatal_sig or deadly or summary_signal:
+        what = summary_signal.group("what").strip() if summary_signal else "deadly signal"
+        exc_type = fatal_sig or ("DeadlySignal" if "deadly" in what else what)
+        frames = _parse_sanitizer_frames(lines, project_root)
+        if not frames:
+            # Fatal Python error stacks use the plain Python frame format
+            for line in lines:
+                m = _PY_FRAME_RE.match(line) or _PY_FRAME_NO_QUOTE_RE.match(line)
+                if m:
+                    frames.append(
+                        _frame_from_python(
+                            m.group("file"),
+                            int(m.group("line")),
+                            m.group("func").strip(),
+                            line.strip(),
+                            project_root,
+                        )
+                    )
+        stack_lines = [
+            line
+            for line in lines
+            if line.strip()
+            and not line.startswith("INFO:")
+            and not line.lstrip().startswith("#") or _SAN_FRAME_RE.match(line)
+        ]
+        stack = "\n".join(stack_lines[:60])
+        crash = NormalizedCrash(
+            kind="signal",
+            exception_type=exc_type,
+            message=what,
+            frames=frames,
+            stack=stack,
+            summary=f"{exc_type}: {what}",
+        )
+        crash.signature = _make_signature(crash.kind, exc_type, what, frames)
+        return crash
+
+    # ---- Leak artifact without sanitizer report ----
+    if kind_hint == "leak":
+        crash = NormalizedCrash(
+            kind="leak",
+            exception_type="Leak",
+            message="Memory leak reported by libFuzzer",
+            stack="\n".join(line for line in lines[-5:] if line.strip()),
+            summary="Leak: memory leak reported by libFuzzer",
+        )
+        crash.signature = _make_signature(crash.kind, crash.exception_type, crash.message, [])
+        return crash
+
+    # ---- Unknown ----
+    meaningful = [
+        line.strip()
+        for line in lines
+        if line.strip()
+        and not line.strip().startswith(("INFO:", "WARNING: Failed to", "#"))
+        and "libFuzzer" not in line
+    ]
+    message = sanitize_message(meaningful[-1] if meaningful else "unknown failure")
+    crash = NormalizedCrash(
+        kind="unknown",
+        exception_type="UnknownCrash",
+        message=message,
+        frames=[],
+        stack="\n".join(meaningful[-20:]),
+        summary=message[:120],
+    )
+    crash.signature = _make_signature(crash.kind, crash.exception_type, message, [])
+    return crash

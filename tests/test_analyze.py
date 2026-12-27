@@ -1,0 +1,480 @@
+import ast
+import textwrap
+from pathlib import Path
+
+import pytest
+
+from fuzzkit.analyze.candidates import (
+    Candidate,
+    Excluded,
+    ParamInfo,
+    TypeSpec,
+    assign_unique_names,
+    collect_test_references,
+    discover,
+    iter_python_files,
+    module_name_for,
+    resolve_annotation,
+)
+
+
+def _spec(expr: str, aliases: dict[str, str] | None = None) -> TypeSpec | None:
+    node = ast.parse(expr, mode="eval").body
+    return resolve_annotation(node, aliases or {})
+
+
+ALIASES = {
+    "Optional": "typing.Optional",
+    "Union": "typing.Union",
+    "List": "typing.List",
+    "Dict": "typing.Dict",
+    "Set": "typing.Set",
+    "Tuple": "typing.Tuple",
+    "Sequence": "collections.abc.Sequence",
+    "Mapping": "collections.abc.Mapping",
+    "Final": "typing.Final",
+}
+
+
+@pytest.mark.parametrize(
+    ("expr", "kind", "described"),
+    [
+        ("bytes", "bytes", "bytes"),
+        ("bytearray", "bytes", "bytes"),
+        ("memoryview", "bytes", "bytes"),
+        ("str", "str", "str"),
+        ("int", "int", "int"),
+        ("float", "float", "float"),
+        ("bool", "bool", "bool"),
+        ("list[bytes]", "list", "list[bytes]"),
+        ("List[int]", "list", "list[int]"),
+        ("list", "list", "list[str]"),
+        ("Sequence[bytes]", "list", "list[bytes]"),
+        ("set[int]", "set", "set[int]"),
+        ("frozenset[str]", "set", "set[str]"),
+        ("Set[bytes]", "set", "set[bytes]"),
+        ("tuple[int, str]", "tuple", "tuple[int, str]"),
+        ("Tuple[int, ...]", "tuple_var", "tuple[int, ...]"),
+        ("tuple", "tuple_var", "tuple[str, ...]"),
+        ("dict[str, int]", "dict", "dict[str, int]"),
+        ("Dict[bytes, list[str]]", "dict", "dict[bytes, list[str]]"),
+        ("Mapping[str, float]", "dict", "dict[str, float]"),
+        ("dict", "dict", "dict[str, str]"),
+        ("dict[tuple[int, ...], int]", "dict", "dict[tuple[int, ...], int]"),
+        ("Optional[int]", "optional", "optional[int]"),
+        ("int | None", "optional", "optional[int]"),
+        ("None | str", "optional", "optional[str]"),
+        ("Optional[Optional[bytes]]", "optional", "optional[bytes]"),
+        ("Union[int, None]", "optional", "optional[int]"),
+        ("Final[int]", "int", "int"),
+        ('"list[bytes]"', "list", "list[bytes]"),
+        ("'Optional[int]'", "optional", "optional[int]"),
+    ],
+)
+def test_resolve_annotation_ok(expr: str, kind: str, described: str):
+    spec = _spec(expr, ALIASES)
+    assert spec is not None
+    assert spec.kind == kind
+    assert spec.describe() == described
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "int | str",
+        "Union[int, str]",
+        "Union[int, str, None]",
+        "dict[list[int], int]",
+        "dict[tuple[tuple[int, ...], ...], int]",
+        "set[list[int]]",
+        "tuple[list[int], ...]",
+        "tuple[int, list[int]]",
+        "SomethingElse",
+        "Any",
+        "Literal['a']",
+        "Callable[[int], str]",
+        "typing.NoSuchThing",
+        '"not valid python !!"',
+    ],
+)
+def test_resolve_annotation_unsupported(expr: str):
+    assert _spec(expr, {**ALIASES, "Any": "typing.Any", "Literal": "typing.Literal", "Callable": "typing.Callable"}) is None
+
+
+def test_resolve_none_node():
+    assert resolve_annotation(None, {}) is None
+    node = ast.parse("None", mode="eval").body
+    spec = resolve_annotation(node, {})
+    assert spec is not None and spec.kind == "none"
+
+
+def test_typespec_helpers():
+    list_of_optional = TypeSpec("list", (TypeSpec("optional", (TypeSpec("int"),)),))
+    assert list_of_optional.depth() == 2
+    assert list_of_optional.leaf_count() == 1
+    assert list_of_optional.is_hashable() is False
+    assert list_of_optional.tag() == "list_of_optional_of_int"
+    assert TypeSpec("tuple", (TypeSpec("int"), TypeSpec("str"))).is_hashable() is True
+    assert TypeSpec("tuple_var", (TypeSpec("list", (TypeSpec("int"),)),)).is_hashable() is False
+    assert TypeSpec("dict", (TypeSpec("str"), TypeSpec("int"))).tag() == "dict_of_str_to_int"
+
+
+def test_iter_python_files_filters(sample_project: Path):
+    files = [p.relative_to(sample_project).as_posix() for p in iter_python_files(sample_project)]
+    assert files == ["src/mylib/__init__.py", "src/mylib/codec.py"]
+    # non-package directories and cache dirs are skipped
+    bad = sample_project / "my-tool" / "x.py"
+    bad.parent.mkdir()
+    bad.write_text("def f(x: bytes): pass\n")
+    hidden = sample_project / ".hidden" / "y.py"
+    hidden.parent.mkdir()
+    hidden.write_text("def g(x: bytes): pass\n")
+    nested = [p.relative_to(sample_project).as_posix() for p in iter_python_files(sample_project)]
+    assert "my-tool/x.py" not in nested
+    assert ".hidden/y.py" not in nested
+
+
+def test_module_name_for(sample_project: Path):
+    assert module_name_for(sample_project, sample_project / "src/mylib/codec.py") == "mylib.codec"
+    assert module_name_for(sample_project, sample_project / "src/mylib/__init__.py") == "mylib"
+    flat = sample_project / "flatpkg" / "mod.py"
+    flat.parent.mkdir()
+    flat.write_text("")
+    # src/ exists, but this file is not under src/, so keep the full path
+    assert module_name_for(sample_project, flat) == "flatpkg.mod"
+
+
+def test_discover_sample(sample_project: Path):
+    candidates, excluded = discover(sample_project, include_excluded=True)
+    assert [c.qualname for c in candidates] == ["decode", "helper"]
+
+    decode = candidates[0]
+    assert decode.module == "mylib.codec"
+    assert decode.entry == "mylib.codec:decode"
+    assert decode.file == "src/mylib/codec.py"
+    assert decode.mode == "function"
+    assert decode.expected_exceptions == ["CodecError"]
+    assert decode.signature == "data: bytes"
+    assert "public API" in decode.reasons
+    assert "in __all__" in decode.reasons
+    assert "called from tests" in decode.reasons
+    assert "scalar arguments" in decode.reasons
+    assert decode.score > candidates[1].score
+    assert decode.branches >= 2
+    assert decode.function_name == "decode"
+    payload = decode.to_dict()
+    assert payload["entry"] == "mylib.codec:decode"
+    assert payload["params"][0] == {"name": "data", "type": "bytes", "kind": "positional", "fuzzed": True}
+
+    helper = candidates[1]
+    assert helper.expected_exceptions == ["CodecError"]
+    assert helper.params[0].has_default is True
+    assert "called from tests" not in helper.reasons  # not referenced in test_codec.py
+
+    reasons = {e.qualname: e.reason for e in excluded}
+    assert reasons["_private_parse"] == "private"
+    assert "async" in reasons["fetch"]
+    assert "io/network/db" in reasons["reads_file"]
+    assert "open" in reasons["reads_file"]
+    assert reasons["no_annotation"] == "unannotated parameter 'data'"
+    assert "too many parameters" in reasons["fanned"]
+
+
+def test_discover_handles_syntax_errors_and_skips_broken(tmp_path: Path):
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("")
+    (pkg / "bad.py").write_text("def broken(:\n")
+    (pkg / "good.py").write_text(
+        "def parse(data: bytes) -> int:\n    return len(data)\n"
+    )
+    candidates, _ = discover(tmp_path)
+    assert [c.entry for c in candidates] == ["pkg.good:parse"]
+
+
+def test_candidate_parameter_kinds_and_types(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        textwrap.dedent(
+            '''\
+            from __future__ import annotations
+            from typing import Optional
+
+            def complex_sig(a: bytes, b: int = 3, *, c: Optional[str] = None, d: float = 1.0) -> None:
+                pass
+            '''
+        ),
+        encoding="utf-8",
+    )
+    candidates, excluded = discover(tmp_path, include_excluded=True)
+    assert [c.qualname for c in candidates] == ["complex_sig"]
+    params = candidates[0].params
+    assert [(p.name, p.kind, p.type.describe() if p.type else None, p.has_default) for p in params] == [
+        ("a", "positional", "bytes", False),
+        ("b", "positional", "int", True),
+        ("c", "kwonly", "optional[str]", True),
+        ("d", "kwonly", "float", True),
+    ]
+
+
+def test_unsupported_parameter_with_default_is_skipped(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        textwrap.dedent(
+            '''\
+            def parse(data: bytes, file: object = None, verbose: bool = False) -> int:
+                return len(data)
+            '''
+        ),
+        encoding="utf-8",
+    )
+    candidates, _ = discover(tmp_path)
+    assert len(candidates) == 1
+    assert [p.name for p in candidates[0].params] == ["data", "verbose"]
+
+
+def test_required_unsupported_parameter_excluded(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        "def parse(data: bytes, cfg: CustomConfig) -> int:\n    return len(data)\n",
+        encoding="utf-8",
+    )
+    candidates, excluded = discover(tmp_path, include_excluded=True)
+    assert candidates == []
+    assert excluded[0].reason == "unsupported type for parameter 'cfg'"
+
+
+def test_no_arguments_and_varargs_excluded(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        textwrap.dedent(
+            '''\
+            def constant() -> int:
+                return 4
+            def variadic(data: bytes, *rest) -> int:
+                return len(data)
+            def kwargs(data: bytes, **kw) -> int:
+                return len(data)
+            '''
+        ),
+        encoding="utf-8",
+    )
+    _, excluded = discover(tmp_path, include_excluded=True)
+    reasons = {e.qualname: e.reason for e in excluded}
+    assert reasons["constant"] == "no fuzzable parameters"
+    assert reasons["variadic"] == "uses *args/**kwargs"
+    assert reasons["kwargs"] == "uses *args/**kwargs"
+
+
+def test_decorators_and_generators(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        textwrap.dedent(
+            '''\
+            import functools
+
+            def passthrough(fn):
+                return fn
+
+            @passthrough
+            def wrapped(data: bytes) -> bytes:
+                return data
+
+            @functools.lru_cache
+            def cached(data: bytes) -> int:
+                return len(data)
+
+            def gen(data: bytes):
+                for b in data:
+                    yield b
+            '''
+        ),
+        encoding="utf-8",
+    )
+    candidates, excluded = discover(tmp_path, include_excluded=True)
+    assert [c.qualname for c in candidates] == ["cached"]
+    reasons = {e.qualname: e.reason for e in excluded}
+    assert reasons["wrapped"] == "decorated with @passthrough"
+    assert reasons["gen"] == "generator function"
+
+
+def test_io_network_detection(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        textwrap.dedent(
+            '''\
+            import socket
+            import os
+            import subprocess
+
+            def net(data: bytes) -> int:
+                s = socket.socket()
+                return len(data)
+
+            def sub(data: bytes) -> int:
+                subprocess.run(["ls"])
+                return len(data)
+
+            def env(data: bytes) -> int:
+                os.system("echo hi")
+                return len(data)
+
+            def imports_os_but_pure(data: bytes) -> int:
+                return len(data)
+            '''
+        ),
+        encoding="utf-8",
+    )
+    candidates, excluded = discover(tmp_path, include_excluded=True)
+    assert [c.qualname for c in candidates] == ["imports_os_but_pure"]
+    reasons = {e.qualname: e.reason for e in excluded}
+    assert "io/network/db" in reasons["net"]
+    assert "io/network/db" in reasons["sub"]
+    assert "os.system" in reasons["env"]
+
+
+def test_class_methods_and_instantiation(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        textwrap.dedent(
+            '''\
+            from dataclasses import dataclass
+
+            class Codec:
+                def __init__(self, prefix: str = "x"):
+                    self.prefix = prefix
+
+                def decode(self, data: bytes) -> str:
+                    return data.decode()
+
+                @staticmethod
+                def parse(data: bytes) -> int:
+                    return len(data)
+
+                @classmethod
+                def build(cls, data: bytes) -> bytes:
+                    return data
+
+                @property
+                def size(self) -> int:
+                    return 0
+
+                def _hidden(self, data: bytes) -> bytes:
+                    return data
+
+            class NeedsArg:
+                def __init__(self, seed: int):
+                    self.seed = seed
+
+                def run(self, data: bytes) -> bytes:
+                    return data
+
+            class Inherited(list):
+                def run(self, data: bytes) -> bytes:
+                    return data
+
+            @dataclass
+            class Point:
+                x: int
+
+                def parse(self, data: bytes) -> bytes:
+                    return data
+
+            @dataclass
+            class Config:
+                x: int = 1
+
+                def parse(self, data: bytes) -> bytes:
+                    return data
+            '''
+        ),
+        encoding="utf-8",
+    )
+    candidates, excluded = discover(tmp_path, include_excluded=True)
+    entries = {c.entry: c for c in candidates}
+    assert "mod:Codec.decode" in entries
+    assert entries["mod:Codec.decode"].mode == "method"
+    assert entries["mod:Codec.decode"].class_name == "Codec"
+    assert entries["mod:Codec.decode"].function_name == "decode"
+    assert "mod:Codec.parse" in entries
+    assert entries["mod:Codec.parse"].mode == "staticmethod"
+    assert "mod:Codec.build" in entries
+    assert entries["mod:Codec.build"].mode == "classmethod"
+    assert "mod:Config.parse" in entries
+    assert entries["mod:Config.parse"].mode == "method"
+
+    reasons = {e.qualname: e.reason for e in excluded}
+    assert reasons["Codec.size"] == "decorated with @property"
+    assert reasons["Codec._hidden"] == "private"
+    assert "NeedsArg is not trivially constructible" in reasons["NeedsArg.run"]
+    assert "Inherited is not trivially constructible" in reasons["Inherited.run"]
+    assert "Point is not trivially constructible" in reasons["Point.parse"]
+
+
+def test_entrypoint_and_test_reference_scoring(tmp_path: Path):
+    (tmp_path / "pyproject.toml").write_text(
+        textwrap.dedent(
+            '''\
+            [project]
+            name = "demo"
+            version = "0.1.0"
+
+            [project.scripts]
+            demo = "demo.cli:main"
+            '''
+        ),
+        encoding="utf-8",
+    )
+    pkg = tmp_path / "demo"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("")
+    (pkg / "cli.py").write_text(
+        "def main(data: bytes) -> int:\n    return len(data)\n"
+    )
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_cli.py").write_text(
+        "from demo.cli import main\n\ndef test_main():\n    main(b'x')\n"
+    )
+    candidates, _ = discover(tmp_path)
+    assert [c.entry for c in candidates] == ["demo.cli:main"]
+    assert "declared entrypoint" in candidates[0].reasons
+    assert "called from tests" in candidates[0].reasons
+    assert collect_test_references(tmp_path) == {"main"}
+
+
+def test_scoring_prefers_parsers(tmp_path: Path):
+    (tmp_path / "parser.py").write_text(
+        textwrap.dedent(
+            '''\
+            def parse(data: bytes) -> int:
+                if not data:
+                    return 0
+                if data[0] == 1:
+                    return 1
+                return len(data)
+
+            def zzz(data: bytes) -> int:
+                return len(data)
+            '''
+        ),
+        encoding="utf-8",
+    )
+    candidates, _ = discover(tmp_path)
+    assert [c.qualname for c in candidates] == ["parse", "zzz"]
+    assert candidates[0].score > candidates[1].score
+
+
+def test_assign_unique_names():
+    def make(qualname, module, name, class_name=None):
+        return Candidate(
+            name=name,
+            qualname=qualname,
+            module=module,
+            file="x.py",
+            lineno=1,
+            params=[ParamInfo("data", TypeSpec("bytes"))],
+            class_name=class_name,
+        )
+
+    a = make("parse", "pkg.one", "parse")
+    b = make("parse", "pkg.two", "parse")
+    c = make("parse", "pkg.three.parse", "parse")
+    d = make("Class.run_thing", "pkg.four", "run_thing", class_name="Class")
+    chosen = assign_unique_names([a, b, c, d], limit=4)
+    assert [x.name for x in chosen] == ["parse", "two-parse", "parse-parse", "Class-run-thing"]
+    limited = assign_unique_names([make("parse", "pkg.one", "parse")], limit=0)
+    assert len(limited) == 1

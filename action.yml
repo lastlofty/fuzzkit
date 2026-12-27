@@ -1,0 +1,100 @@
+name: "Fuzzkit CI"
+description: "Replay the saved fuzzing corpus and known crash inputs, fail on regressions."
+author: "lastlofty"
+branding:
+  icon: "shield"
+  color: "purple"
+
+inputs:
+  backend:
+    description: "Execution backend: docker, local or auto."
+    required: false
+    default: "docker"
+  target:
+    description: "Comma-separated target names to check (default: all targets)."
+    required: false
+    default: ""
+  report:
+    description: "Write Markdown/HTML reports for the CI run and upload them as an artifact (true/false)."
+    required: false
+    default: "true"
+  python-version:
+    description: "Python version used for the fuzzkit CLI."
+    required: false
+    default: "3.12"
+  working-directory:
+    description: "Project directory containing fuzzkit.yaml."
+    required: false
+    default: "."
+  cache:
+    description: "Cache the fuzzing corpus and crash index between workflow runs (true/false)."
+    required: false
+    default: "true"
+  cache-key:
+    description: "Optional extra cache key suffix, e.g. a lockfile hash."
+    required: false
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install fuzzkit
+      shell: bash
+      run: python -m pip install --upgrade pip && python -m pip install "${{ github.action_path }}"
+
+    - name: Install atheris (local backend)
+      if: inputs.backend == 'local'
+      shell: bash
+      run: python -m pip install "atheris==3.0.0"
+
+    - name: Restore fuzzing corpus and crash index
+      if: inputs.cache == 'true'
+      uses: actions/cache@v4
+      with:
+        path: |
+          ${{ inputs.working-directory }}/.fuzzkit/corpus
+          ${{ inputs.working-directory }}/.fuzzkit/crashes
+        key: fuzzkit-${{ runner.os }}-${{ inputs.cache-key }}-${{ hashFiles(format('{0}/fuzzkit.yaml', inputs.working-directory), format('{0}/pyproject.toml', inputs.working-directory), format('{0}/.fuzzkit/targets/*.py', inputs.working-directory)) }}
+        restore-keys: |
+          fuzzkit-${{ runner.os }}-${{ inputs.cache-key }}-
+          fuzzkit-${{ runner.os }}-
+
+    - name: Run fuzzkit ci
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        FUZZKIT_BACKEND: ${{ inputs.backend }}
+        FUZZKIT_TARGETS: ${{ inputs.target }}
+        FUZZKIT_REPORT: ${{ inputs.report }}
+      run: |
+        set -euo pipefail
+        args=(ci --backend "$FUZZKIT_BACKEND")
+        if [ -n "$FUZZKIT_TARGETS" ]; then
+          IFS=',' read -ra targets <<< "$FUZZKIT_TARGETS"
+          for raw in "${targets[@]}"; do
+            name="${raw//[[:space:]]/}"
+            if [ -n "$name" ]; then
+              args+=(--target "$name")
+            fi
+          done
+        fi
+        if [ "$FUZZKIT_REPORT" = "true" ]; then
+          args+=(--report)
+        fi
+        fuzzkit "${args[@]}"
+
+    - name: Upload fuzzkit reports
+      if: always() && inputs.report == 'true'
+      uses: actions/upload-artifact@v4
+      with:
+        name: fuzzkit-reports
+        path: |
+          ${{ inputs.working-directory }}/.fuzzkit/runs/*/report.md
+          ${{ inputs.working-directory }}/.fuzzkit/runs/*/report.html
+        if-no-files-found: ignore
+        retention-days: 14

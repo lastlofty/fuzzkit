@@ -1,0 +1,8 @@
+# Local fuzzkit state (harnesses in targets/ and seeds in seeds/ are meant to be committed)
+runs/
+crashes/
+corpus/
+.build/
+.work/
+latest_run
+__pycache__/

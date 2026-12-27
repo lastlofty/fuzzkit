@@ -1,0 +1,39 @@
+# fuzzkit configuration. Edit freely: targets, limits, seeds.
+# Run `fuzzkit run` to fuzz the targets below.
+version: 1
+python: '3.12'
+targets:
+- name: decode-escapes
+  entry: vulnparser.parser:decode_escapes
+  harness: .fuzzkit/targets/decode-escapes.py
+  input: bytes
+  seeds:
+  - .fuzzkit/seeds/decode-escapes/literal-00-tests_test_parser.py-0
+  - .fuzzkit/seeds/decode-escapes/literal-01-tests_test_parser.py-0
+  - .fuzzkit/seeds/decode-escapes/literal-02-tests_test_parser.py-0
+  - .fuzzkit/seeds/decode-escapes/fixture-ratio.msg
+  - .fuzzkit/seeds/decode-escapes/fixture-extended.msg
+  - .fuzzkit/seeds/decode-escapes/fixture-text.msg
+  timeout_seconds: 30
+- name: parse-packet
+  entry: vulnparser.parser:parse_packet
+  harness: .fuzzkit/targets/parse-packet.py
+  input: bytes
+  seeds:
+  - .fuzzkit/seeds/parse-packet/literal-00-tests_test_parser.py-0
+  - .fuzzkit/seeds/parse-packet/literal-01-tests_test_parser.py-0
+  - .fuzzkit/seeds/parse-packet/literal-02-tests_test_parser.py-0
+  - .fuzzkit/seeds/parse-packet/literal-03-tests_test_parser.py-0
+  - .fuzzkit/seeds/parse-packet/literal-04-tests_test_parser.py-0
+  - .fuzzkit/seeds/parse-packet/literal-05-tests_test_parser.py-0
+  - .fuzzkit/seeds/parse-packet/literal-06-tests_test_parser.py-0
+  - .fuzzkit/seeds/parse-packet/fixture-escapes.txt
+  timeout_seconds: 30
+limits:
+  cpus: 2.0
+  memory: 1g
+  time: 10m
+  workers: 4
+sanitizers:
+  asan: false
+  ubsan: false

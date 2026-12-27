@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Environments
+.venv/
+venv/
+env/
+
+# Tooling
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Fuzzkit local state (harnesses, seeds and fuzzkit.yaml stay committed)
+.fuzzkit/runs/
+.fuzzkit/corpus/
+.fuzzkit/crashes/
+.fuzzkit/.build/
+.fuzzkit/.work/
+.fuzzkit/runs
+.fuzzkit/latest_run
+
+# OS
+.DS_Store

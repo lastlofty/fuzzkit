@@ -1,0 +1,294 @@
+"""Loading, validation and saving of ``fuzzkit.yaml``."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from fuzzkit.errors import FuzzkitError
+from fuzzkit.util import parse_duration, parse_size
+
+SUPPORTED_VERSION = 1
+SUPPORTED_INPUTS = ("bytes", "str")
+
+
+@dataclass
+class TargetConfig:
+    name: str
+    entry: str  # "module:function" or "module:Class.method"
+    harness: str  # path relative to project root, e.g. ".fuzzkit/targets/foo.py"
+    input: str = "bytes"
+    seeds: list[str] = field(default_factory=list)
+    timeout_seconds: int = 30
+
+    @property
+    def module(self) -> str:
+        return self.entry.split(":", 1)[0]
+
+    @property
+    def symbol(self) -> str:
+        return self.entry.split(":", 1)[1]
+
+    @property
+    def is_method(self) -> bool:
+        return "." in self.symbol
+
+    @property
+    def function_name(self) -> str:
+        return self.symbol.rsplit(".", 1)[-1]
+
+    def validate(self) -> None:
+        if not self.name or not self.name.replace("_", "").replace("-", "").isalnum():
+            raise FuzzkitError(
+                f"Target name {self.name!r} must be a non-empty identifier "
+                "(letters, digits, '_' or '-')"
+            )
+        if ":" not in self.entry or self.entry.startswith(":") or self.entry.endswith(":"):
+            raise FuzzkitError(
+                f"Target {self.name!r}: entry must look like 'package.module:function' "
+                f"or 'package.module:Class.method', got {self.entry!r}"
+            )
+        module, symbol = self.entry.split(":", 1)
+        if not all(part.isidentifier() for part in module.split(".")):
+            raise FuzzkitError(
+                f"Target {self.name!r}: invalid module path {module!r} in entry"
+            )
+        if not all(part.isidentifier() for part in symbol.split(".")):
+            raise FuzzkitError(
+                f"Target {self.name!r}: invalid symbol {symbol!r} in entry"
+            )
+        if not self.harness:
+            raise FuzzkitError(f"Target {self.name!r}: harness path is required")
+        if Path(self.harness).is_absolute():
+            raise FuzzkitError(
+                f"Target {self.name!r}: harness must be a relative path, got {self.harness!r}"
+            )
+        if self.input not in SUPPORTED_INPUTS:
+            raise FuzzkitError(
+                f"Target {self.name!r}: input must be one of {SUPPORTED_INPUTS}, got {self.input!r}"
+            )
+        if not isinstance(self.timeout_seconds, int) or self.timeout_seconds <= 0:
+            raise FuzzkitError(
+                f"Target {self.name!r}: timeout_seconds must be a positive integer"
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "entry": self.entry,
+            "harness": self.harness,
+            "input": self.input,
+            "seeds": list(self.seeds),
+            "timeout_seconds": self.timeout_seconds,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "TargetConfig":
+        if not isinstance(data, dict):
+            raise FuzzkitError(f"Each target must be a mapping, got {type(data).__name__}")
+        known = {"name", "entry", "harness", "input", "seeds", "timeout_seconds"}
+        unknown = set(data) - known
+        if unknown:
+            raise FuzzkitError(
+                f"Target {data.get('name', '?')!r}: unknown fields {sorted(unknown)}"
+            )
+        missing = [k for k in ("name", "entry", "harness") if not data.get(k)]
+        if missing:
+            raise FuzzkitError(f"Target is missing required fields: {', '.join(missing)}")
+        seeds = data.get("seeds") or []
+        if isinstance(seeds, str):
+            raise FuzzkitError(
+                f"Target {data['name']!r}: seeds must be a list of paths, not a string"
+            )
+        target = cls(
+            name=str(data["name"]),
+            entry=str(data["entry"]),
+            harness=str(data["harness"]),
+            input=str(data.get("input", "bytes")),
+            seeds=[str(s) for s in seeds],
+            timeout_seconds=int(data.get("timeout_seconds", 30)),
+        )
+        target.validate()
+        return target
+
+
+@dataclass
+class LimitsConfig:
+    cpus: float = 2.0
+    memory: str = "1g"
+    time: str = "10m"
+    workers: int = 4
+    seed: int | None = None
+
+    @property
+    def time_seconds(self) -> int:
+        return parse_duration(self.time, field="limits.time")
+
+    @property
+    def memory_bytes(self) -> int:
+        return parse_size(self.memory, field="limits.memory")
+
+    def validate(self) -> None:
+        if isinstance(self.cpus, bool) or not isinstance(self.cpus, (int, float)) or self.cpus <= 0:
+            raise FuzzkitError(f"limits.cpus must be a positive number, got {self.cpus!r}")
+        parse_size(self.memory, field="limits.memory")
+        parse_duration(self.time, field="limits.time")
+        if isinstance(self.workers, bool) or not isinstance(self.workers, int) or self.workers < 1:
+            raise FuzzkitError(f"limits.workers must be a positive integer, got {self.workers!r}")
+        if self.seed is not None and (isinstance(self.seed, bool) or not isinstance(self.seed, int)):
+            raise FuzzkitError(f"limits.seed must be an integer, got {self.seed!r}")
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "cpus": self.cpus,
+            "memory": self.memory,
+            "time": self.time,
+            "workers": self.workers,
+        }
+        if self.seed is not None:
+            data["seed"] = self.seed
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "LimitsConfig":
+        data = data or {}
+        if not isinstance(data, dict):
+            raise FuzzkitError("limits must be a mapping")
+        unknown = set(data) - {"cpus", "memory", "time", "workers", "seed"}
+        if unknown:
+            raise FuzzkitError(f"limits: unknown fields {sorted(unknown)}")
+        limits = cls(
+            cpus=data.get("cpus", 2.0),
+            memory=str(data.get("memory", "1g")),
+            time=str(data.get("time", "10m")),
+            workers=data.get("workers", 4),
+            seed=data.get("seed"),
+        )
+        limits.validate()
+        return limits
+
+
+@dataclass
+class SanitizersConfig:
+    asan: bool = False
+    ubsan: bool = False
+
+    def validate(self) -> None:
+        if not isinstance(self.asan, bool) or not isinstance(self.ubsan, bool):
+            raise FuzzkitError("sanitizers.asan and sanitizers.ubsan must be booleans")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"asan": self.asan, "ubsan": self.ubsan}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "SanitizersConfig":
+        data = data or {}
+        if not isinstance(data, dict):
+            raise FuzzkitError("sanitizers must be a mapping")
+        unknown = set(data) - {"asan", "ubsan"}
+        if unknown:
+            raise FuzzkitError(f"sanitizers: unknown fields {sorted(unknown)}")
+        cfg = cls(asan=bool(data.get("asan", False)), ubsan=bool(data.get("ubsan", False)))
+        cfg.validate()
+        return cfg
+
+
+@dataclass
+class FuzzkitConfig:
+    version: int = SUPPORTED_VERSION
+    python: str = "3.12"
+    targets: list[TargetConfig] = field(default_factory=list)
+    limits: LimitsConfig = field(default_factory=LimitsConfig)
+    sanitizers: SanitizersConfig = field(default_factory=SanitizersConfig)
+
+    def validate(self) -> None:
+        if self.version != SUPPORTED_VERSION:
+            raise FuzzkitError(
+                f"Unsupported fuzzkit.yaml version {self.version!r} "
+                f"(this fuzzkit understands version {SUPPORTED_VERSION})"
+            )
+        if not isinstance(self.python, str) or not self.python.strip():
+            raise FuzzkitError("python must be a version string like '3.12'")
+        if not self.targets:
+            raise FuzzkitError("fuzzkit.yaml defines no targets")
+        seen: set[str] = set()
+        for target in self.targets:
+            target.validate()
+            if target.name in seen:
+                raise FuzzkitError(f"Duplicate target name: {target.name!r}")
+            seen.add(target.name)
+        self.limits.validate()
+        self.sanitizers.validate()
+
+    def get_target(self, name: str) -> TargetConfig:
+        for target in self.targets:
+            if target.name == name:
+                return target
+        known = ", ".join(t.name for t in self.targets) or "<none>"
+        raise FuzzkitError(f"Unknown target {name!r}. Known targets: {known}")
+
+    def select_targets(self, names: list[str] | None) -> list[TargetConfig]:
+        if not names:
+            return list(self.targets)
+        return [self.get_target(name) for name in names]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "version": self.version,
+            "python": self.python,
+            "targets": [t.to_dict() for t in self.targets],
+            "limits": self.limits.to_dict(),
+            "sanitizers": self.sanitizers.to_dict(),
+        }
+
+    def to_yaml(self) -> str:
+        body = yaml.safe_dump(
+            self.to_dict(), sort_keys=False, allow_unicode=True, default_flow_style=False
+        )
+        header = (
+            "# fuzzkit configuration. Edit freely: targets, limits, seeds.\n"
+            "# Run `fuzzkit run` to fuzz the targets below.\n"
+        )
+        return header + body
+
+    def save(self, path: Path) -> None:
+        self.validate()
+        path.write_text(self.to_yaml(), encoding="utf-8")
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "FuzzkitConfig":
+        if not isinstance(data, dict):
+            raise FuzzkitError("fuzzkit.yaml must contain a mapping at the top level")
+        known = {"version", "python", "targets", "limits", "sanitizers"}
+        unknown = set(data) - known
+        if unknown:
+            raise FuzzkitError(f"fuzzkit.yaml: unknown top-level fields {sorted(unknown)}")
+        raw_targets = data.get("targets") or []
+        if not isinstance(raw_targets, list):
+            raise FuzzkitError("fuzzkit.yaml: targets must be a list")
+        cfg = cls(
+            version=data.get("version", SUPPORTED_VERSION),
+            python=str(data.get("python", "3.12")),
+            targets=[TargetConfig.from_dict(t) for t in raw_targets],
+            limits=LimitsConfig.from_dict(data.get("limits")),
+            sanitizers=SanitizersConfig.from_dict(data.get("sanitizers")),
+        )
+        cfg.validate()
+        return cfg
+
+    @classmethod
+    def load(cls, path: Path) -> "FuzzkitConfig":
+        if not path.exists():
+            raise FuzzkitError(
+                f"{path} not found. Run `fuzzkit init` first to create it."
+            )
+        try:
+            data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except yaml.YAMLError as exc:
+            raise FuzzkitError(f"Could not parse {path}: {exc}") from exc
+        if data is None:
+            raise FuzzkitError(f"{path} is empty")
+        return cls.from_dict(data)

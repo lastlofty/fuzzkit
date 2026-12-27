@@ -1,0 +1,194 @@
+import textwrap
+from pathlib import Path
+
+from fuzzkit.analyze.candidates import ParamInfo, TypeSpec, discover
+from fuzzkit.analyze.harness import generate_harness
+
+
+def _by_name(root: Path) -> dict:
+    candidates, _ = discover(root)
+    return {c.function_name: c for c in candidates}
+
+
+def test_single_bytes_harness(sample_project: Path):
+    source = generate_harness(_by_name(sample_project)["decode"])
+    assert "from mylib.codec import decode, CodecError" in source
+    assert "with atheris.instrument_imports():" in source
+    assert "EXPECTED_EXCEPTIONS = (CodecError,)" in source
+    assert "arg0 = data" in source
+    assert "    try:\n        decode(arg0)\n    except EXPECTED_EXCEPTIONS:" in source
+    assert "atheris.Setup(sys.argv, TestOneInput)" in source
+    assert "atheris.Fuzz()" in source
+    assert 'if __name__ == "__main__":' in source
+    compile(source, "harness.py", "exec")
+
+
+def test_single_bytes_harness_without_expected_exceptions(tmp_path: Path):
+    (tmp_path / "mod.py").write_text("def helper(value: int) -> int:\n    return value * 2\n")
+    source = generate_harness(_by_name(tmp_path)["helper"])
+    assert "from mod import helper" in source
+    assert "EXPECTED_EXCEPTIONS" not in source
+    assert "    arg0 = fdp.ConsumeInt(4)\n    helper(arg0)" in source
+    compile(source, "harness.py", "exec")
+
+
+def test_integer_harness_with_module_exceptions(sample_project: Path):
+    # Every function in a module that defines an exception class catches it.
+    source = generate_harness(_by_name(sample_project)["helper"])
+    assert "from mylib.codec import helper, CodecError" in source
+    assert "    arg0 = fdp.ConsumeInt(4)" in source
+    assert "    try:\n        helper(arg0)\n    except EXPECTED_EXCEPTIONS:" in source
+    compile(source, "harness.py", "exec")
+
+
+def test_single_str_uses_whole_input(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        "def parse(text: str) -> int:\n    if text == 'boom':\n        raise ValueError\n    return len(text)\n"
+    )
+    source = generate_harness(_by_name(tmp_path)["parse"])
+    assert "arg0 = fdp.ConsumeUnicodeNoSurrogates(fdp.remaining_bytes())" in source
+    compile(source, "harness.py", "exec")
+
+
+def test_containers_generate_helpers(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        textwrap.dedent(
+            '''\
+            from typing import Optional
+
+            def parse(
+                mapping: dict[str, int],
+                flag: Optional[bytes] = None,
+                items: list[int] = None,
+                pair: tuple[bytes, str] = None,
+            ) -> int:
+                if flag == b"boom":
+                    raise ValueError("flag")
+                return len(mapping) + len(items or ()) + len(pair or ())
+
+            def parse_rest(rest: tuple[int, ...], tags: set[str]) -> int:
+                return len(rest) + len(tags)
+            '''
+        )
+    )
+    candidates = _by_name(tmp_path)
+    source = generate_harness(candidates["parse"])
+    compile(source, "harness.py", "exec")
+    assert "def _consume_dict_of_str_to_int(fdp):" in source
+    assert "def _consume_optional_of_bytes(fdp):" in source
+    assert "def _consume_list_of_int(fdp):" in source
+    assert "def _consume_tuple_of_bytes_and_str(fdp):" in source
+    assert "arg0 = _consume_dict_of_str_to_int(fdp)" in source
+    assert "arg1 = _consume_optional_of_bytes(fdp)" in source
+    assert "arg2 = _consume_list_of_int(fdp)" in source
+    assert "arg3 = _consume_tuple_of_bytes_and_str(fdp)" in source
+    assert "EXPECTED_EXCEPTIONS" not in source
+
+    source_rest = generate_harness(candidates["parse_rest"])
+    compile(source_rest, "harness.py", "exec")
+    assert "def _consume_tuple_var_of_int(fdp):" in source_rest
+    assert "def _consume_set_of_str(fdp):" in source_rest
+    assert "arg0 = _consume_tuple_var_of_int(fdp)" in source_rest
+    assert "arg1 = _consume_set_of_str(fdp)" in source_rest
+
+
+def test_nested_containers_are_ordered(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        "def parse(values: list[list[bytes]]) -> int:\n    return len(values)\n"
+    )
+    source = generate_harness(_by_name(tmp_path)["parse"])
+    compile(source, "harness.py", "exec")
+    outer = source.index("def _consume_list_of_list_of_bytes(fdp):")
+    inner = source.index("def _consume_list_of_bytes(fdp):")
+    assert inner < outer  # helper defined before use
+
+
+def test_set_dict_optional_and_scalars(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        textwrap.dedent(
+            '''\
+            from typing import Optional
+
+            def parse(
+                values: set[int],
+                ratio: float,
+                enabled: bool,
+                maybe: Optional[dict[bytes, list[str]]] = None,
+            ) -> int:
+                return len(values)
+            '''
+        )
+    )
+    source = generate_harness(_by_name(tmp_path)["parse"])
+    compile(source, "harness.py", "exec")
+    assert "fdp.ConsumeFloat()" in source
+    assert "fdp.ConsumeBool()" in source
+    assert "def _consume_set_of_int(fdp):" in source
+    assert "def _consume_optional_of_dict_of_bytes_to_list_of_str(fdp):" in source
+    assert "def _consume_dict_of_bytes_to_list_of_str(fdp):" in source
+
+
+def test_kwonly_arguments_are_passed_by_keyword(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        "def parse(data: bytes, *, limit: int = 4) -> int:\n    return len(data) + limit\n"
+    )
+    source = generate_harness(_by_name(tmp_path)["parse"])
+    compile(source, "harness.py", "exec")
+    assert "    arg1 = fdp.ConsumeInt(4)" in source
+    assert "parse(arg0, limit=arg1)" in source
+
+
+def test_method_and_static_harness_calls(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        textwrap.dedent(
+            '''\
+            class Codec:
+                def decode(self, data: bytes) -> str:
+                    return data.decode()
+
+                @staticmethod
+                def parse(data: bytes) -> int:
+                    return len(data)
+
+                @classmethod
+                def build(cls, data: bytes) -> bytes:
+                    return data
+            '''
+        )
+    )
+    candidates = _by_name(tmp_path)
+    method = generate_harness(candidates["decode"])
+    assert "from mod import Codec\n" in method
+    assert "Codec().decode(arg0)" in method
+    compile(method, "harness.py", "exec")
+    static = generate_harness(candidates["parse"])
+    assert "Codec.parse(arg0)" in static
+    assert "from mod import Codec\n" in static
+    compile(static, "harness.py", "exec")
+    klass = generate_harness(candidates["build"])
+    assert "Codec.build(arg0)" in klass
+    compile(klass, "harness.py", "exec")
+
+
+def test_header_note_is_embedded(tmp_path: Path):
+    (tmp_path / "mod.py").write_text("def parse(data: bytes) -> int:\n    return len(data)\n")
+    source = generate_harness(_by_name(tmp_path)["parse"], header_note="Custom note\nsecond line")
+    assert "Custom note\nsecond line" in source
+    assert source.startswith('"""Atheris harness for ``mod:parse``.')
+
+
+def test_harness_accepts_hand_built_candidate():
+    from fuzzkit.analyze.candidates import Candidate
+
+    candidate = Candidate(
+        name="parse-data",
+        qualname="parse",
+        module="pkg.mod",
+        file="pkg/mod.py",
+        lineno=1,
+        params=[ParamInfo("data", TypeSpec("bytes"))],
+    )
+    source = generate_harness(candidate)
+    assert "from pkg.mod import parse" in source
+    assert "parse(arg0)" in source
+    compile(source, "harness.py", "exec")
