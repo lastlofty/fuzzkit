@@ -136,6 +136,8 @@ def generate_harness(candidate: Candidate, *, header_note: str | None = None) ->
         call = f"{candidate.class_name}.{candidate.function_name}({', '.join(call_args)})"
     else:
         call = f"{candidate.function_name}({', '.join(call_args)})"
+    if candidate.is_async:
+        call = f"asyncio.run({call})"
 
     imports = [candidate.function_name if candidate.mode == "function" else candidate.class_name]
     imports += [e for e in candidate.expected_exceptions if e not in imports]
@@ -151,6 +153,8 @@ def generate_harness(candidate: Candidate, *, header_note: str | None = None) ->
         lines.append(header_note)
     lines.append('"""')
     lines.append("")
+    if candidate.is_async:
+        lines.append("import asyncio")
     lines.append("import sys")
     lines.append("")
     lines.append("import atheris")

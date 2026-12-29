@@ -1,0 +1,75 @@
+"""Guards for repository-level assets: action manifest, workflow and demo config."""
+
+from pathlib import Path
+
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DEMO_DIR = REPO_ROOT / "examples" / "vulnerable-parser"
+
+
+def test_action_manifest_is_composite_and_wires_reports_and_code_scanning():
+    data = yaml.safe_load((REPO_ROOT / "action.yml").read_text(encoding="utf-8"))
+    assert data["runs"]["using"] == "composite"
+    inputs = data["inputs"]
+    for name in (
+        "backend",
+        "target",
+        "report",
+        "code-scanning",
+        "comment",
+        "python-version",
+        "working-directory",
+        "cache",
+        "cache-key",
+    ):
+        assert name in inputs, f"missing action input {name}"
+
+    steps = data["runs"]["steps"]
+    uses = [str(step.get("uses", "")) for step in steps]
+    assert "actions/cache@v4" in uses
+    assert any(use.startswith("github/codeql-action/upload-sarif@") for use in uses)
+    assert any(use.startswith("actions/github-script@") for use in uses)
+    assert any(use.startswith("actions/upload-artifact@") for use in uses)
+
+    text = (REPO_ROOT / "action.yml").read_text(encoding="utf-8")
+    assert "--report" in text
+    assert "report.sarif" in text
+    assert "fuzzkit-report.sarif" in text
+    assert "<!-- fuzzkit-ci -->" in text
+
+    # The PR comment step must not break builds when pull-requests: write is absent.
+    comment_step = next(
+        step for step in steps if str(step.get("uses", "")).startswith("actions/github-script@")
+    )
+    assert comment_step.get("continue-on-error") is True
+    assert "pull_request" in comment_step.get("if", "")
+
+
+def test_project_workflow_runs_unit_and_docker_jobs():
+    data = yaml.safe_load(
+        (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    )
+    jobs = data["jobs"]
+    assert {"unit", "docker-integration"} <= set(jobs)
+    unit_runs = [str(step.get("run", "")) for step in jobs["unit"]["steps"]]
+    assert any('pytest -q -m "not docker"' in run for run in unit_runs)
+    docker_runs = [str(step.get("run", "")) for step in jobs["docker-integration"]["steps"]]
+    assert any("pytest -q -m docker" in run for run in docker_runs)
+
+
+def test_demo_has_committed_config_harnesses_and_seeds():
+    config = yaml.safe_load((DEMO_DIR / "fuzzkit.yaml").read_text(encoding="utf-8"))
+    assert {target["name"] for target in config["targets"]} == {
+        "decode-escapes",
+        "parse-packet",
+    }
+    for target in config["targets"]:
+        harness = DEMO_DIR / target["harness"]
+        assert harness.is_file()
+        assert "atheris.Fuzz()" in harness.read_text(encoding="utf-8")
+        assert target["seeds"]
+        assert all((DEMO_DIR / seed).is_file() for seed in target["seeds"])
+    gitignore = (DEMO_DIR / ".fuzzkit" / ".gitignore").read_text(encoding="utf-8")
+    for entry in ("runs/", "crashes/", "corpus/", ".build/", ".work/", "latest_run"):
+        assert entry in gitignore

@@ -146,7 +146,7 @@ def test_module_name_for(sample_project: Path):
 
 def test_discover_sample(sample_project: Path):
     candidates, excluded = discover(sample_project, include_excluded=True)
-    assert [c.qualname for c in candidates] == ["decode", "helper"]
+    assert [c.qualname for c in candidates] == ["decode", "helper", "fetch"]
 
     decode = candidates[0]
     assert decode.module == "mylib.codec"
@@ -169,11 +169,16 @@ def test_discover_sample(sample_project: Path):
     helper = candidates[1]
     assert helper.expected_exceptions == ["CodecError"]
     assert helper.params[0].has_default is True
+    assert helper.is_async is False
     assert "called from tests" not in helper.reasons  # not referenced in test_codec.py
+
+    fetch = candidates[2]
+    assert fetch.entry == "mylib.codec:fetch"
+    assert fetch.is_async is True
+    assert fetch.to_dict()["is_async"] is True
 
     reasons = {e.qualname: e.reason for e in excluded}
     assert reasons["_private_parse"] == "private"
-    assert "async" in reasons["fetch"]
     assert "io/network/db" in reasons["reads_file"]
     assert "open" in reasons["reads_file"]
     assert reasons["no_annotation"] == "unannotated parameter 'data'"

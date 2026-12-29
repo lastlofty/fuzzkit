@@ -15,7 +15,15 @@ inputs:
     required: false
     default: ""
   report:
-    description: "Write Markdown/HTML reports for the CI run and upload them as an artifact (true/false)."
+    description: "Write Markdown/HTML/SARIF reports for the CI run and upload them as an artifact (true/false)."
+    required: false
+    default: "true"
+  code-scanning:
+    description: "Upload report.sarif to GitHub Code Scanning (requires security-events: write and GitHub Advanced Security on private repositories)."
+    required: false
+    default: "false"
+  comment:
+    description: "Post or update a pull request comment with the report (requires pull-requests: write; pull_request events only)."
     required: false
     default: "true"
   python-version:
@@ -88,6 +96,34 @@ runs:
         fi
         fuzzkit "${args[@]}"
 
+    - name: Collect latest fuzzkit reports
+      id: reports
+      if: always() && inputs.report == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+        rm -f "$RUNNER_TEMP/fuzzkit-report.md" "$RUNNER_TEMP/fuzzkit-report.sarif"
+        if [ -f .fuzzkit/latest_run ]; then
+          run_id="$(tr -d '[:space:]' < .fuzzkit/latest_run)"
+          for ext in md sarif; do
+            src=".fuzzkit/runs/$run_id/report.$ext"
+            if [ -f "$src" ]; then
+              cp "$src" "$RUNNER_TEMP/fuzzkit-report.$ext"
+            fi
+          done
+        fi
+        if [ -f "$RUNNER_TEMP/fuzzkit-report.md" ]; then
+          echo "markdown=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "markdown=false" >> "$GITHUB_OUTPUT"
+        fi
+        if [ -f "$RUNNER_TEMP/fuzzkit-report.sarif" ]; then
+          echo "sarif=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "sarif=false" >> "$GITHUB_OUTPUT"
+        fi
+
     - name: Upload fuzzkit reports
       if: always() && inputs.report == 'true'
       uses: actions/upload-artifact@v4
@@ -96,5 +132,40 @@ runs:
         path: |
           ${{ inputs.working-directory }}/.fuzzkit/runs/*/report.md
           ${{ inputs.working-directory }}/.fuzzkit/runs/*/report.html
+          ${{ inputs.working-directory }}/.fuzzkit/runs/*/report.sarif
         if-no-files-found: ignore
         retention-days: 14
+
+    - name: Upload SARIF to GitHub Code Scanning
+      if: always() && inputs.report == 'true' && inputs.code-scanning == 'true' && steps.reports.outputs.sarif == 'true'
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ runner.temp }}/fuzzkit-report.sarif
+        category: fuzzkit
+
+    - name: Comment report on pull request
+      if: always() && inputs.report == 'true' && inputs.comment == 'true' && github.event_name == 'pull_request' && steps.reports.outputs.markdown == 'true'
+      uses: actions/github-script@v7
+      continue-on-error: true
+      env:
+        FUZZKIT_REPORT_PATH: ${{ runner.temp }}/fuzzkit-report.md
+      with:
+        script: |
+          const fs = require('fs');
+          const marker = '<!-- fuzzkit-ci -->';
+          let body = marker + '\n' + fs.readFileSync(process.env.FUZZKIT_REPORT_PATH, 'utf8');
+          const limit = 60000;
+          if (body.length > limit) {
+            body = body.slice(0, limit) + '\n\n… (truncated — see the fuzzkit-reports workflow artifact)\n';
+          }
+          const { owner, repo } = context.repo;
+          const issue_number = context.issue.number;
+          const comments = await github.paginate(github.rest.issues.listComments, {
+            owner, repo, issue_number, per_page: 100,
+          });
+          const existing = comments.find((c) => c.body && c.body.includes(marker));
+          if (existing) {
+            await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+          } else {
+            await github.rest.issues.createComment({ owner, repo, issue_number, body });
+          }

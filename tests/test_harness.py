@@ -170,6 +170,94 @@ def test_method_and_static_harness_calls(tmp_path: Path):
     compile(klass, "harness.py", "exec")
 
 
+def test_async_function_and_method_harnesses(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        textwrap.dedent(
+            '''\
+            class Codec:
+                async def decode(self, data: bytes) -> str:
+                    return data.decode()
+
+            class Worker:
+                @staticmethod
+                async def parse(data: bytes) -> int:
+                    return len(data)
+
+            async def fetch(data: bytes) -> bytes:
+                return data
+            '''
+        )
+    )
+    candidates = _by_name(tmp_path)
+    fetch = generate_harness(candidates["fetch"])
+    assert "import asyncio\nimport sys" in fetch
+    assert "    asyncio.run(fetch(arg0))" in fetch
+    compile(fetch, "harness.py", "exec")
+
+    method = generate_harness(candidates["decode"])
+    assert "asyncio.run(Codec().decode(arg0))" in method
+    compile(method, "harness.py", "exec")
+
+    static = generate_harness(candidates["parse"])
+    assert "asyncio.run(Worker.parse(arg0))" in static
+    compile(static, "harness.py", "exec")
+
+
+def test_async_harness_keeps_expected_exceptions(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        textwrap.dedent(
+            '''\
+            class FetchError(ValueError):
+                pass
+
+            async def fetch(data: bytes) -> bytes:
+                if data == b"boom":
+                    raise FetchError("boom")
+                return data
+            '''
+        )
+    )
+    source = generate_harness(_by_name(tmp_path)["fetch"])
+    assert "from mod import fetch, FetchError" in source
+    assert "EXPECTED_EXCEPTIONS = (FetchError,)" in source
+    assert "    try:\n        asyncio.run(fetch(arg0))\n    except EXPECTED_EXCEPTIONS:" in source
+    compile(source, "harness.py", "exec")
+
+
+def test_async_harness_runs_coroutine_and_catches_expected_errors(tmp_path: Path, monkeypatch):
+    import contextlib
+    import sys
+    import types
+
+    (tmp_path / "async_mod.py").write_text(
+        textwrap.dedent(
+            '''\
+            class AsyncBoom(ValueError):
+                pass
+
+            async def parse(data: bytes) -> int:
+                if data == b"x":
+                    raise AsyncBoom("x")
+                return len(data)
+            '''
+        )
+    )
+    source = generate_harness(_by_name(tmp_path)["parse"])
+    fake_atheris = types.ModuleType("atheris")
+    fake_atheris.instrument_imports = contextlib.nullcontext  # type: ignore[attr-defined]
+    fake_atheris.FuzzedDataProvider = lambda data: data  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "atheris", fake_atheris)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "async_mod", raising=False)
+    namespace: dict = {"__name__": "async_harness_under_test"}
+    exec(compile(source, "harness.py", "exec"), namespace)
+    # Returns normally: proves asyncio.run actually awaited the coroutine.
+    namespace["TestOneInput"](b"abc")
+    # Expected validation error propagates from the coroutine and is caught.
+    namespace["TestOneInput"](b"x")
+    monkeypatch.delitem(sys.modules, "async_mod", raising=False)
+
+
 def test_header_note_is_embedded(tmp_path: Path):
     (tmp_path / "mod.py").write_text("def parse(data: bytes) -> int:\n    return len(data)\n")
     source = generate_harness(_by_name(tmp_path)["parse"], header_note="Custom note\nsecond line")

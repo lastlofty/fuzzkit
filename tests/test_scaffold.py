@@ -9,7 +9,7 @@ from fuzzkit.scaffold import init_project
 
 def test_init_creates_config_harnesses_and_seeds(sample_project: Path):
     result = init_project(sample_project)
-    assert [c.name for c in result.candidates] == ["decode", "helper"]
+    assert [c.name for c in result.candidates] == ["decode", "helper", "fetch"]
     assert result.seed_counts["decode"] >= 2
     assert "helper" in result.seed_counts
     assert result.warnings  # excluded functions are reported
@@ -17,7 +17,7 @@ def test_init_creates_config_harnesses_and_seeds(sample_project: Path):
     config_path = sample_project / "fuzzkit.yaml"
     assert config_path.is_file()
     config = FuzzkitConfig.load(config_path)
-    assert [t.name for t in config.targets] == ["decode", "helper"]
+    assert [t.name for t in config.targets] == ["decode", "helper", "fetch"]
     assert config.targets[0].entry == "mylib.codec:decode"
     assert config.targets[0].harness == ".fuzzkit/targets/decode.py"
     assert config.targets[0].input == "bytes"
@@ -79,16 +79,28 @@ def test_init_max_targets(sample_project: Path):
 
 def test_init_no_candidates_explains_why(tmp_path: Path):
     (tmp_path / "mod.py").write_text(
-        "async def fetch(data: bytes) -> bytes:\n    return data\n"
+        "def gen(data: bytes):\n    yield data\n"
         "def _hidden(data: bytes) -> bytes:\n    return data\n"
     )
     with pytest.raises(FuzzkitError) as info:
         init_project(tmp_path)
     message = str(info.value)
     assert "No fuzzable functions found" in message
-    assert "async functions" in message
+    assert "generator" in message
     assert "private" in message
     assert not (tmp_path / "fuzzkit.yaml").exists()
+
+
+def test_init_generates_async_harness(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        "async def fetch(data: bytes) -> bytes:\n    return data\n"
+    )
+    result = init_project(tmp_path)
+    assert [c.name for c in result.candidates] == ["fetch"]
+    harness = (tmp_path / ".fuzzkit/targets/fetch.py").read_text(encoding="utf-8")
+    assert "import asyncio" in harness
+    assert "asyncio.run(fetch(arg0))" in harness
+    compile(harness, "harness.py", "exec")
 
 
 def test_init_missing_directory(tmp_path: Path):

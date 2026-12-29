@@ -188,9 +188,10 @@ def test_report_command(project: Path, tmp_path: Path, monkeypatch):
     result = runner.invoke(app, ["report", "-p", str(project)])
     assert result.exit_code == 0, result.output
     assert f"Report for run {run_id} written:" in result.output
-    assert "md:" in result.output and "html:" in result.output
+    assert "md:" in result.output and "html:" in result.output and "sarif:" in result.output
     assert (runs[-1] / "report.md").is_file()
     assert (runs[-1] / "report.html").is_file()
+    assert json.loads((runs[-1] / "report.sarif").read_text(encoding="utf-8"))["version"] == "2.1.0"
 
     out_dir = tmp_path / "out"
     result = runner.invoke(
@@ -199,6 +200,15 @@ def test_report_command(project: Path, tmp_path: Path, monkeypatch):
     assert result.exit_code == 0, result.output
     assert (out_dir / "report.md").is_file()
     assert not (out_dir / "report.html").exists()
+    assert not (out_dir / "report.sarif").exists()
+
+    sarif_dir = tmp_path / "sarif-out"
+    result = runner.invoke(
+        app, ["report", "-p", str(project), "--run", run_id, "--format", "sarif", "-o", str(sarif_dir)]
+    )
+    assert result.exit_code == 0, result.output
+    assert (sarif_dir / "report.sarif").is_file()
+    assert not (sarif_dir / "report.md").exists()
 
     result = runner.invoke(app, ["report", "-p", str(project), "--format", "pdf"])
     assert result.exit_code == 2
@@ -273,6 +283,9 @@ def test_ci_command_pass_fail_and_report(project: Path, monkeypatch):
     ci_run_dir = project / ".fuzzkit" / "runs" / latest
     assert (ci_run_dir / "report.md").is_file()
     assert (ci_run_dir / "report.html").is_file()
+    ci_sarif = json.loads((ci_run_dir / "report.sarif").read_text(encoding="utf-8"))
+    assert ci_sarif["runs"][0]["properties"]["runId"] == latest
+    assert ci_sarif["runs"][0]["results"]
     assert json.loads((ci_run_dir / "meta.json").read_text(encoding="utf-8"))["kind"] == "ci"
 
     # If the crash was marked fixed before, the same failure is a regression.

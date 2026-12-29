@@ -5,15 +5,16 @@ from fuzzkit.paths import Workspace
 from fuzzkit.report.builder import build_report_context
 from fuzzkit.report.html import render_html
 from fuzzkit.report.markdown import render_markdown
+from fuzzkit.report.sarif import render_sarif
 
-FORMATS = ("md", "html")
+FORMATS = ("md", "html", "sarif")
 
 
 def write_reports(
     workspace: Workspace,
     run_id: str,
     *,
-    formats: tuple[str, ...] = ("md", "html"),
+    formats: tuple[str, ...] = FORMATS,
     output_dir: Path | None = None,
 ) -> dict[str, Path]:
     for fmt in formats:
@@ -31,7 +32,18 @@ def write_reports(
         path = target_dir / "report.html"
         path.write_text(render_html(ctx), encoding="utf-8")
         written["html"] = path
+    if "sarif" in formats:
+        path = target_dir / "report.sarif"
+        path.write_text(render_sarif(ctx), encoding="utf-8")
+        written["sarif"] = path
     return written
 
 
-__all__ = ["build_report_context", "render_html", "render_markdown", "write_reports"]
+__all__ = [
+    "FORMATS",
+    "build_report_context",
+    "render_html",
+    "render_markdown",
+    "render_sarif",
+    "write_reports",
+]

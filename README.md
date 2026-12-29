@@ -4,7 +4,7 @@
 
 Fuzzkit — это CLI и локальный инструмент, который превращает любой Python-репозиторий в цель для coverage-guided фаззинга за одну команду. Он находит функции-кандидаты, сам генерирует harness'ы для [Atheris](https://github.com/google/atheris), запускает фаззинг в изолированном Docker-окружении, дедуплицирует и минимизирует краши, а затем превращает находки в понятный отчёт и регрессионную проверку для CI.
 
-> **Статус:** MVP реализован — `init → run → triage → report → repro → ci` работают, включая Docker-песочницу, дедупликацию, delta-debugging минимизацию, Markdown/HTML-отчёты и composite GitHub Action. Открытыми остаются прогон на реальных open-source библиотеках и SARIF/web UI (см. дорожную карту).
+> **Статус:** MVP реализован — `init → run → triage → report → repro → ci` работают, включая Docker-песочницу, дедупликацию, delta-debugging минимизацию, Markdown/HTML/SARIF-отчёты, `async`-цели, GitHub Code Scanning, комментарии в PR и composite GitHub Action. Открытыми остаются прогон на реальных open-source библиотеках и интерактивный web UI (см. дорожную карту).
 
 ---
 
@@ -26,7 +26,7 @@ fuzzkit --version
 cd examples/vulnerable-parser
 fuzzkit init                          # уже выполнено в репозитории; --force пересоберёт конфиг и harness'ы
 fuzzkit run --time 1m --workers 2     # Docker-бэкенд выбирается автоматически
-fuzzkit report                        # .fuzzkit/runs/<run-id>/report.{md,html}
+fuzzkit report                        # .fuzzkit/runs/<run-id>/report.{md,html,sarif}
 fuzzkit repro <crash-id>              # повторить конкретный краш
 fuzzkit ci                            # быстрая регрессия по сохранённому корпусу и крашам
 ```
@@ -38,7 +38,7 @@ cd my-project
 fuzzkit init                          # найти цели, создать fuzzkit.yaml, harness'ы и seed'ы
 # просмотреть fuzzkit.yaml и .fuzzkit/targets/*.py, при необходимости поправить
 fuzzkit run --time 10m --workers 4
-fuzzkit report --format html --output ./fuzz-report
+fuzzkit report --format all --output ./fuzz-report   # md + html + sarif
 ```
 
 `fuzzkit run` и `fuzzkit ci` возвращают `0` при успехе и `1` при найденных крашах/регрессиях; ошибки конфигурации и использования — код `2`. Отладочные сообщения и прогресс идут в stdout.
@@ -55,11 +55,17 @@ fuzzkit report --format html --output ./fuzz-report
 
 ### GitHub Actions
 
-Composite action в корне репозитория (`action.yml`) ставит fuzzkit, восстанавливает кеш `.fuzzkit/corpus` и `.fuzzkit/crashes`, запускает `fuzzkit ci` и при `report: true` загружает отчёты артефактом:
+Composite action в корне репозитория (`action.yml`) ставит fuzzkit, восстанавливает кеш `.fuzzkit/corpus` и `.fuzzkit/crashes`, запускает `fuzzkit ci` и при `report: true` загружает `report.md`/`report.html`/`report.sarif` артефактом. Дополнительно он умеет загружать SARIF в GitHub Code Scanning (`code-scanning: true`) и обновлять комментарий в PR (`comment: true`, по умолчанию):
 
 ```yaml
 name: Fuzz regression
 on: [push, pull_request]
+
+permissions:
+  contents: read
+  security-events: write   # для code-scanning: true
+  pull-requests: write     # для comment: true
+
 jobs:
   fuzzkit:
     runs-on: ubuntu-latest
@@ -70,9 +76,11 @@ jobs:
           target: ""          # или "parse-packet,decode-escapes"
           report: "true"
           cache: "true"
+          code-scanning: "true"
+          comment: "true"
 ```
 
-Входы action: `backend` (`docker`/`local`/`auto`), `target`, `report`, `python-version`, `working-directory`, `cache`, `cache-key`. Чтобы `ci` реально что-то проверял в CI, корпус и индекс крашей должны быть получены предыдущим `fuzzkit run` и восстановлены из кеша (или закоммичены в вашу ветку/артефакт). Собственный CI проекта (`.github/workflows/ci.yml`) прогоняет unit-тесты и Docker-интеграцию.
+Входы action: `backend` (`docker`/`local`/`auto`), `target`, `report`, `code-scanning`, `comment`, `python-version`, `working-directory`, `cache`, `cache-key`. Для загрузки SARIF в Code Scanning нужны `security-events: write` и GitHub Advanced Security для приватных репозиториев; для комментария в PR — `pull-requests: write` (шаг комментария не роняет workflow при нехватке прав). Комментарий помечается маркером `<!-- fuzzkit-ci -->` и обновляется на последующих пушах вместо создания нового. Чтобы `ci` реально что-то проверял в CI, корпус и индекс крашей должны быть получены предыдущим `fuzzkit run` и восстановлены из кеша (или закоммичены в вашу ветку/артефакт). Собственный CI проекта (`.github/workflows/ci.yml`) прогоняет unit-тесты и Docker-интеграцию.
 
 ---
 
@@ -143,15 +151,15 @@ fuzzkit ci                            # быстрая регрессия для
 ### `fuzzkit report`
 
 - Markdown/HTML-отчёт (`report.md`, `report.html`): динамика покрытия (inline SVG-график), число новых рёбер/веток, найденные краши, стек, превью минимального входа (repr/hex/ascii), время первого появления, таблица известных крашей со статусами.
+- SARIF 2.1.0 (`report.sarif`) для GitHub Code Scanning и других SARIF-потребителей: по одному правилу на краш, `level: error`, локация — верхний пользовательский кадр стека (или файл минимального входа для timeout/OOM), `partialFingerprints.fuzzkitCrashId/v1` = стабильный `crash-id`, свойства запуска (`runId`, `fixedCrashIds`, `regressedCrashIds`). На прошедшем CI-прогоне результаты пусты — Code Scanning закрывает исправленные алерты.
 - Список «трофеев»: что найдено за прогон, что подтверждено исправленным и что регрессировало.
-- `--run <id>` выбирает запуск (по умолчанию последний), `--format md|html|all`, `--output <dir>`.
-- Экспорт в SARIF (для GitHub Code Scanning) — в следующих версиях.
+- `--run <id>` выбирает запуск (по умолчанию последний), `--format md|html|sarif|all`, `--output <dir>`.
 
 ### `fuzzkit ci`
 
 - Прогоняет сохранённый корпус, все известные краш-входы и стартовые seed'ы за короткое время (`-runs=0`, один вызов libFuzzer на цель; при падении без артефактов — fallback-повтор краш-входов по одному).
 - Падает с понятным сообщением, кодом `1` и артефактами, если краш вернулся; при прохождении помечает открытые краши как `fixed` (`fixed_at = run_id`), а при повторном появлении исправленного краша помечает его `regressed`.
-- Пишет полноценный запуск `kind: "ci"` с `meta.json`/`stats.json`; `--report` дополнительно рендерит Markdown/HTML.
+- Пишет полноценный запуск `kind: "ci"` с `meta.json`/`stats.json`; `--report` дополнительно рендерит Markdown/HTML/SARIF.
 - Кеширует корпус и индекс крашей между запусками GitHub Actions.
 - Готовый composite action: `uses: lastlofty/fuzzkit@v1` (см. раздел «GitHub Actions» выше).
 
@@ -266,8 +274,8 @@ flowchart LR
 | **Sandbox worker** | Контейнер с Python-проектом, Atheris и libFuzzer; фаззит один harness. |
 | **Triage** | Нормализация стеков, дедупликация, delta-debugging минимизация, проверка воспроизводимости, ведение индекса крашей. |
 | **Artifacts store** | Локальная папка `.fuzzkit/runs/<run-id>/`; в будущем — S3-совместимое хранилище. |
-| **Reporter** | Markdown/HTML-отчёт (inline SVG-графики), позже SARIF. |
-| **CI adapter** | `fuzzkit ci`, composite GitHub Action, кеш корпуса и индекса крашей; комментарий в PR — позже. |
+| **Reporter** | Markdown/HTML-отчёт (inline SVG-графики) и SARIF 2.1.0. |
+| **CI adapter** | `fuzzkit ci`, composite GitHub Action, кеш корпуса и индекса крашей, загрузка SARIF в Code Scanning, комментарий в PR. |
 | **Web UI (позже)** | FastAPI + React-дашборд: запуски, краши, графики покрытия. |
 
 Архитектурные решения зафиксированы в [`docs/adr/`](docs/adr/): выбор Atheris + Docker-песочницы, нормализация и дедупликация крашей, delta debugging, устройство CI-режима и кеширования, рестарты воркеров и бэкенды.
@@ -283,7 +291,7 @@ flowchart LR
 - отбирать функции с детерминированным поведением и простыми типами аргументов;
 - преобразовывать сырые байты в аргументы через `FuzzedDataProvider`;
 - различать ожидаемые ошибки валидации и настоящие падения;
-- корректно обрабатывать `async`, классы, методы и функции с зависимостями;
+- корректно обрабатывать классы, методы (`self`, `@staticmethod`, `@classmethod`) и `async`-функции (harness вызывает их через `asyncio.run`);
 - не ломать проект и не запускать опасный код на этапе анализа.
 
 Генерация — эвристическая и всегда показывается пользователю; harness'ы можно править руками.
@@ -330,8 +338,8 @@ flowchart LR
 | Фаззинг | Atheris + libFuzzer; ASan/UBSan для C-расширений |
 | Песочница | Docker SDK for Python, лимиты контейнера |
 | Хранение | локальная файловая система (`.fuzzkit/`) |
-| Отчёты | Markdown, HTML (шаблоны Jinja2, inline SVG) |
-| CI | GitHub Action (composite), `actions/cache`, `actions/upload-artifact` |
+| Отчёты | Markdown, HTML (шаблоны Jinja2, inline SVG), SARIF 2.1.0 |
+| CI | GitHub Action (composite), `actions/cache`, `actions/upload-artifact`, Code Scanning, комментарий в PR |
 | Тесты | pytest, in-memory `FakeBackend`, Docker-интеграция с демо-репозиторием |
 | Web UI (позже) | FastAPI + React/Vite |
 
@@ -349,10 +357,10 @@ flowchart LR
 
 ### После MVP
 
+- ✅ SARIF-экспорт, загрузка в GitHub Code Scanning и комментарии в PR.
+- ✅ Поддержка `async`-функций и классов/методов в analyzer и harness'ах.
 - Интерактивный HTML-дашборд с историей запусков (статический HTML-отчёт уже есть).
-- SARIF-экспорт и комментарии в PR.
-- Поддержка `async`-функций, классов и веб-обработчиков.
-- Фаззинг HTTP API (OpenAPI/FastAPI) по тому же принципу.
+- Поддержка веб-обработчиков и фаззинг HTTP API (OpenAPI/FastAPI) по тому же принципу.
 - Адаптеры для других языков (Ruzzy для Ruby, libFuzzer для C/C++).
 
 ---
@@ -382,7 +390,7 @@ pytest -q                     # всё вместе
 
 Docker-тесты помечены `docker` и `slow`, пропускаются, если Docker-демон недоступен, и переиспользуют один прогон демо-проекта на модуль. Бюджет фаззинга настраивается переменными `FUZZKIT_TEST_RUN_SECONDS` (по умолчанию `20`) и `FUZZKIT_TEST_WORKERS` (`2`); полный приёмочный прогон — `FUZZKIT_TEST_RUN_SECONDS=300 FUZZKIT_TEST_WORKERS=4 pytest -q -m docker`.
 
-Структура тестов: `tests/test_analyze.py`, `test_harness.py`, `test_seeds.py`, `test_scaffold.py` (analyzer и `init`), `test_config.py`, `test_util.py` (конфиг и утилиты), `test_normalize.py`, `test_dedupe.py`, `test_minimize.py`, `test_triage.py` (триаж), `test_stream.py`, `test_orchestrator.py`, `test_ci.py` (оркестрация и CI через `FakeBackend`), `test_report.py`, `test_cli.py` (рендер отчётов и CLI), `test_demo.py` (тесты демо-проекта), `test_integration.py` (Docker).
+Структура тестов: `tests/test_analyze.py`, `test_harness.py`, `test_seeds.py`, `test_scaffold.py` (analyzer и `init`), `test_config.py`, `test_util.py` (конфиг и утилиты), `test_normalize.py`, `test_dedupe.py`, `test_minimize.py`, `test_triage.py` (триаж), `test_stream.py`, `test_orchestrator.py`, `test_ci.py` (оркестрация и CI через `FakeBackend`), `test_report.py`, `test_cli.py` (рендер отчётов, включая SARIF, и CLI), `test_repo_assets.py` (манифест action, workflow и демо-конфиг), `test_demo.py` (тесты демо-проекта), `test_integration.py` (Docker).
 
 ---
 
@@ -438,13 +446,14 @@ fuzzkit/
 │   └── report/
 │       ├── builder.py         # сбор контекста отчёта (fuzz и ci)
 │       ├── markdown.py
-│       └── html.py            # Jinja2 + inline SVG
+│       ├── html.py            # Jinja2 + inline SVG
+│       └── sarif.py           # SARIF 2.1.0 для Code Scanning
 ├── examples/
 │   └── vulnerable-parser/     # демо с тремя посаженными багами
 │       ├── fuzzkit.yaml
 │       └── .fuzzkit/{targets,seeds,.gitignore}
 ├── tests/
-├── docs/adr/                  # архитектурные решения (ADR 0001–0005)
+├── docs/adr/                  # архитектурные решения (ADR 0001–0006)
 ├── .github/workflows/ci.yml   # unit + Docker integration
 ├── action.yml                 # composite GitHub Action
 ├── pyproject.toml

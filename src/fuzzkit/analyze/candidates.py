@@ -314,6 +314,7 @@ class Candidate:
     branches: int = 0
     file_size: int = 0
     docstring: str | None = None
+    is_async: bool = False
 
     @property
     def entry(self) -> str:
@@ -353,6 +354,7 @@ class Candidate:
             "score": round(self.score, 2),
             "branches": self.branches,
             "reasons": list(self.reasons),
+            "is_async": self.is_async,
         }
 
 
@@ -814,10 +816,9 @@ def _analyze_function(
 
     if node.name.startswith("_"):
         return exclude("private")
-    if isinstance(node, ast.AsyncFunctionDef):
-        return exclude("async functions are not supported yet")
     if _is_generator(node):  # type: ignore[arg-type]
         return exclude("generator function")
+    is_async = isinstance(node, ast.AsyncFunctionDef)
 
     mode = "function"
     for dec in node.decorator_list:
@@ -950,6 +951,7 @@ def _analyze_function(
         branches=branches,
         file_size=file_size,
         docstring=doc.splitlines()[0].strip() if doc else None,
+        is_async=is_async,
     )
     return candidate, None
 

@@ -287,13 +287,13 @@ def run(
 @app.command()
 def report(
     run_id: Optional[str] = typer.Option(None, "--run", "-r", help="Run id (default: latest run)."),
-    fmt: str = typer.Option("all", "--format", "-f", help="Report format: md, html or all."),
+    fmt: str = typer.Option("all", "--format", "-f", help="Report format: md, html, sarif or all."),
     output: Optional[Path] = typer.Option(
         None, "--output", "-o", help="Directory to write reports into (default: run directory)."
     ),
     project: Optional[Path] = _project_option(),
 ):
-    """Render Markdown and HTML reports for a run."""
+    """Render Markdown, HTML and SARIF reports for a run."""
     from fuzzkit.report import FORMATS, write_reports
 
     fmt = fmt.lower()
@@ -305,7 +305,7 @@ def report(
     elif fmt in FORMATS:
         formats = (fmt,)
     else:
-        _fail(FuzzkitError(f"Unknown report format {fmt!r}; choose md, html or all"))
+        _fail(FuzzkitError(f"Unknown report format {fmt!r}; choose md, html, sarif or all"))
         return
 
     try:
@@ -408,7 +408,7 @@ def ci(
         None, "--target", help="Limit to a target name (repeatable)."
     ),
     report: bool = typer.Option(
-        False, "--report", help="Also write Markdown/HTML reports for the CI run."
+        False, "--report", help="Also write Markdown/HTML/SARIF reports for the CI run."
     ),
     project: Optional[Path] = _project_option(),
 ):

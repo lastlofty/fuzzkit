@@ -66,9 +66,9 @@ def init_project(
             top = sorted(reasons.items(), key=lambda kv: -kv[1])[:5]
             details = " Reasons: " + ", ".join(f"{k} ×{v}" for k, v in top)
         raise FuzzkitError(
-            "No fuzzable functions found. Fuzzkit looks for public, synchronous "
-            "functions with annotated parameters (bytes, str, int, float, bool, "
-            "list, dict, tuple, set, Optional) that do not touch files, network or "
+            "No fuzzable functions found. Fuzzkit looks for public functions "
+            "(synchronous or async) with annotated parameters (bytes, str, int, "
+            "float, bool, list, dict, tuple, set, Optional) that do not touch files, network or "
             f"databases.{details}"
         )
 

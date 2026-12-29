@@ -9,6 +9,7 @@ from fuzzkit.report import FORMATS, write_reports
 from fuzzkit.report.builder import build_report_context, preview_bytes
 from fuzzkit.report.html import render_html, sparkline_svg
 from fuzzkit.report.markdown import render_markdown
+from fuzzkit.report.sarif import FINGERPRINT_KEY, SARIF_SCHEMA, render_sarif
 from fuzzkit.triage.dedupe import CrashIndex, CrashRecord
 from fuzzkit.util import write_json
 
@@ -519,23 +520,133 @@ def test_sparkline_svg_edge_cases():
     assert "6" in svg  # flat series still gets a non-zero upper axis bound
 
 
+def test_sarif_export_rules_locations_and_fingerprints(tmp_path: Path):
+    workspace = Workspace(tmp_path)
+    run_dir = _write_run(workspace, RUN_ID, {}, _fuzz_stats())
+    crash_dir = run_dir / "crash-deadbeef"
+    crash_dir.mkdir()
+    (crash_dir / "input").write_bytes(b"PKT\x00")
+    write_json(
+        crash_dir / "meta.json",
+        _crash_payload(
+            "deadbeef",
+            target="parse-packet",
+            summary="ValueError: bad <input>",
+            frames=[
+                {"file": "/fuzz/harness.py", "line": 21, "function": "TestOneInput", "is_user": False, "is_harness": True},
+                {"file": "/etc/passwd", "line": 1, "function": "leak", "is_user": True, "is_harness": False},
+                {"file": "src/mod.py", "line": 10, "function": "parse", "is_user": True, "is_harness": False},
+                {"file": "src/mod.py", "line": 99, "function": "caller", "is_user": True, "is_harness": False},
+            ],
+        ),
+    )
+    timeout_dir = run_dir / "crash-time0001"
+    timeout_dir.mkdir()
+    (timeout_dir / "input").write_bytes(b"x")
+    write_json(
+        timeout_dir / "meta.json",
+        _crash_payload(
+            "time0001",
+            kind="timeout",
+            exception_type="Timeout",
+            summary="Timeout: Execution timed out after 30s",
+            frames=[],
+            input_size=1,
+        ),
+    )
+
+    ctx = build_report_context(workspace, RUN_ID)
+    doc = json.loads(render_sarif(ctx))
+    assert doc["$schema"] == SARIF_SCHEMA
+    assert doc["version"] == "2.1.0"
+    assert len(doc["runs"]) == 1
+    run = doc["runs"][0]
+    driver = run["tool"]["driver"]
+    assert driver["name"] == "fuzzkit"
+    assert driver["version"]
+    assert run["automationDetails"] == {"id": "fuzzkit/"}
+    assert run["properties"]["runId"] == RUN_ID
+    assert run["properties"]["status"] == "completed"
+
+    rules = {rule["id"]: rule for rule in driver["rules"]}
+    results = {result["partialFingerprints"][FINGERPRINT_KEY]: result for result in run["results"]}
+    assert set(results) == {"deadbeef", "time0001"}
+    assert len(driver["rules"]) == 2
+
+    exception = results["deadbeef"]
+    assert exception["ruleId"] == "fuzzkit/parse-packet/deadbeef"
+    assert driver["rules"][exception["ruleIndex"]]["id"] == exception["ruleId"]
+    assert exception["level"] == "error" and exception["kind"] == "fail"
+    assert "ValueError: bad <input>" in exception["message"]["text"]
+    assert "fuzzkit repro deadbeef" in exception["message"]["text"]
+    assert "b'PKT\\x00'" in exception["message"]["text"]
+    location = exception["locations"][0]
+    assert location["physicalLocation"]["artifactLocation"]["uri"] == "src/mod.py"
+    assert location["physicalLocation"]["region"] == {"startLine": 10}
+    assert location["logicalLocations"][0]["fullyQualifiedName"] == "parse"
+    assert exception["properties"]["isNew"] is True
+    assert exception["properties"]["target"] == "parse-packet"
+    assert rules[exception["ruleId"]]["defaultConfiguration"]["level"] == "error"
+    assert "security" in rules[exception["ruleId"]]["properties"]["tags"]
+
+    timeout = results["time0001"]
+    fallback = timeout["locations"][0]["physicalLocation"]
+    assert fallback["artifactLocation"]["uri"] == f".fuzzkit/runs/{RUN_ID}/crash-time0001/input"
+    assert fallback["region"] == {"startLine": 1}
+
+
+def test_sarif_empty_results_for_fixed_crashes(tmp_path: Path):
+    workspace = Workspace(tmp_path)
+    ci_id = "20260102-000000-cccc"
+    meta = {
+        "run_id": ci_id,
+        "kind": "ci",
+        "status": "passed",
+        "started_at": "2026-01-02T00:00:00Z",
+        "finished_at": "2026-01-02T00:00:02Z",
+        "targets": [],
+        "crashes": [],
+        "fixed": ["fix00001"],
+        "regressed": [],
+        "result_targets": [],
+    }
+    _write_run(workspace, ci_id, meta, {"kind": "ci", "totals": {}, "targets": {}})
+    index = CrashIndex(workspace)
+    index.upsert(
+        _index_record("fix00001", status="fixed", fixed_at=ci_id, first_seen=STARTED)
+    )
+    index.save()
+
+    ctx = build_report_context(workspace, ci_id)
+    doc = json.loads(render_sarif(ctx))
+    run = doc["runs"][0]
+    assert run["results"] == []
+    assert run["tool"]["driver"]["rules"] == []
+    assert run["properties"]["fixedCrashIds"] == ["fix00001"]
+    assert run["properties"]["regressedCrashIds"] == []
+
+
 def test_write_reports_formats_and_errors(tmp_path: Path):
     workspace = Workspace(tmp_path)
     run_dir = _write_run(workspace, RUN_ID, {}, _fuzz_stats())
-    assert FORMATS == ("md", "html")
+    assert FORMATS == ("md", "html", "sarif")
 
     written = write_reports(workspace, RUN_ID)
-    assert set(written) == {"md", "html"}
+    assert set(written) == {"md", "html", "sarif"}
     assert written["md"] == run_dir / "report.md"
     assert written["html"] == run_dir / "report.html"
+    assert written["sarif"] == run_dir / "report.sarif"
     assert "Fuzzkit report" in written["md"].read_text(encoding="utf-8")
     assert "<!doctype html>" in written["html"].read_text(encoding="utf-8")
+    sarif = json.loads(written["sarif"].read_text(encoding="utf-8"))
+    assert sarif["version"] == "2.1.0"
 
     out_dir = tmp_path / "export"
     written_md = write_reports(workspace, RUN_ID, formats=("md",), output_dir=out_dir)
     assert list(written_md) == ["md"]
     assert (out_dir / "report.md").is_file()
     assert not (out_dir / "report.html").exists()
+    assert not (out_dir / "report.sarif").exists()
 
     with pytest.raises(FuzzkitError, match="Unknown report format"):
         write_reports(workspace, RUN_ID, formats=("pdf",))

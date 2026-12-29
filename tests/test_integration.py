@@ -214,6 +214,21 @@ def test_fuzzing_run_finds_all_three_seeded_bugs(fuzzed_demo: FuzzedDemo):
     assert "<svg" in html
     assert f"fuzzkit repro {next(iter(crashes))}" in markdown
 
+    sarif = json.loads((run_dir / "report.sarif").read_text(encoding="utf-8"))
+    assert sarif["version"] == "2.1.0"
+    sarif_run = sarif["runs"][0]
+    assert sarif_run["properties"]["runId"] == run_id
+    assert len(sarif_run["results"]) == 3
+    assert len(sarif_run["tool"]["driver"]["rules"]) == 3
+    sarif_ids = {
+        result["partialFingerprints"]["fuzzkitCrashId/v1"] for result in sarif_run["results"]
+    }
+    assert sarif_ids == set(crashes)
+    for result in sarif_run["results"]:
+        location = result["locations"][0]["physicalLocation"]
+        assert location["artifactLocation"]["uri"] == "src/vulnparser/parser.py"
+        assert location["region"]["startLine"] > 0
+
 
 def test_ci_detects_crashes_on_buggy_code_within_a_minute(fuzzed_demo: FuzzedDemo, tmp_path: Path):
     # Copy the already-fuzzed project (including its corpus and crash index).
@@ -248,6 +263,9 @@ def test_ci_detects_crashes_on_buggy_code_within_a_minute(fuzzed_demo: FuzzedDem
     ci_dir = project / ".fuzzkit" / "runs" / ci_runs[0]
     assert (ci_dir / "report.md").is_file()
     assert (ci_dir / "report.html").is_file()
+    ci_sarif = json.loads((ci_dir / "report.sarif").read_text(encoding="utf-8"))
+    assert ci_sarif["runs"][0]["properties"]["kind"] == "ci"
+    assert ci_sarif["runs"][0]["results"]
     report_md = (ci_dir / "report.md").read_text(encoding="utf-8")
     assert "| Kind | ci |" in report_md
     assert "Regression results" in report_md
@@ -328,6 +346,15 @@ def test_ci_passes_on_fixed_code_and_catches_regression(
         encoding="utf-8"
     )
     assert "Fixed after regression" in report_md or "Fixed" in report_md
+    # A passing CI run has no SARIF results, so Code Scanning closes the alerts.
+    fixed_sarif = json.loads(
+        (project / ".fuzzkit" / "runs" / fixed_run_id / "report.sarif").read_text(
+            encoding="utf-8"
+        )
+    )
+    fixed_props = fixed_sarif["runs"][0]["properties"]
+    assert fixed_sarif["runs"][0]["results"] == []
+    assert set(fixed_props["fixedCrashIds"]) == crash_ids
 
     # Restore the buggy parser: CI must fail fast and flag the regressed crash.
     parser_path.write_text(original, encoding="utf-8")
