@@ -1,8 +1,11 @@
 import re
+import traceback
 from pathlib import Path
 
 from fuzzkit.triage.normalize import (
     NormalizedCrash,
+    is_infra_failure,
+    is_reproduced,
     normalize_output,
     sanitize_message,
     strip_ansi,
@@ -160,6 +163,48 @@ def test_ubsan_report():
     assert crash.signature.startswith("sanitizer:UndefinedBehaviorSanitizer: division by zero:")
 
 
+def test_ubsan_runtime_error_with_stack_frames():
+    output = (
+        "/src/project/src/c.c:9:5: runtime error: division by zero\n"
+        "    #0 0x401234 in compute /src/project/src/c.c:9:5\n"
+        "    #1 0x401999 in main /src/project/src/main.c:30:3\n"
+        "SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior /src/project/src/c.c:9:5 in compute\n"
+    )
+    crash = normalize_output(output)
+    assert crash.kind == "sanitizer"
+    assert crash.exception_type == "UndefinedBehaviorSanitizer: division by zero"
+    assert crash.message == "division by zero"
+    assert [f.function for f in crash.frames] == ["compute", "main"]
+    assert crash.user_frames[0].file == "src/c.c"
+    assert crash.signature == (
+        "sanitizer:UndefinedBehaviorSanitizer: division by zero @ "
+        "src/c.c:compute:9 | src/main.c:main:30"
+    )
+
+
+def test_exception_messages_with_sanitizer_text_stay_exceptions():
+    for message in (
+        "runtime error: division by zero",
+        "ERROR: AddressSanitizer: heap-buffer-overflow detected",
+    ):
+        output = (
+            "Traceback (most recent call last):\n"
+            '  File "/src/project/pkg/mod.py", line 5, in parse\n'
+            "    check(payload)\n"
+            f"ValueError: {message}\n"
+        )
+        crash = normalize_output(output)
+        assert crash.kind == "exception"
+        assert crash.exception_type == "ValueError"
+        assert crash.message == message
+        assert crash.signature == "exception:ValueError @ pkg/mod.py:parse:5"
+
+
+def test_sanitizer_markers_must_be_real_line_headers():
+    crash = normalize_output("note about ERROR: AddressSanitizer: heap-buffer-overflow\n")
+    assert crash.kind == "unknown"
+
+
 def test_timeout():
     crash = normalize_output("timeout", timed_out=True, timeout_seconds=30)
     assert crash.kind == "timeout"
@@ -168,24 +213,170 @@ def test_timeout():
     assert crash.signature == "timeout"
     assert crash.summary == "Timeout: Execution timed out after 30s"
 
+    marker = normalize_output(
+        "==7== ERROR: libFuzzer: timeout after 10 seconds\n", timeout_seconds=10
+    )
+    assert marker.kind == "timeout"
+    assert marker.message == "Execution timed out after 10s"
+
+    # A filename hint alone is no evidence: it must not force a timeout.
     hint = normalize_output("anything", kind_hint="timeout")
-    assert hint.kind == "timeout"
-    assert hint.message == "Execution timed out"
+    assert hint.kind == "unknown"
+    # Only an otherwise-unknown *confirmed* crash falls back to the hint.
+    confirmed = normalize_output("anything", kind_hint="timeout", confirmed=True)
+    assert confirmed.kind == "timeout"
+    assert confirmed.message == "Execution timed out"
 
 
 def test_oom():
-    crash = normalize_output("", kind_hint="oom")
+    crash = normalize_output("==5== ERROR: libFuzzer: out-of-memory (used: 128Mb)\n")
     assert crash.kind == "oom"
     assert crash.exception_type == "OutOfMemory"
     assert crash.signature == "oom"
     assert "Allocation limit" in crash.message
 
+    hint = normalize_output("", kind_hint="oom")
+    assert hint.kind == "unknown"
+    assert normalize_output("", kind_hint="oom", confirmed=True).kind == "oom"
+
 
 def test_leak():
-    crash = normalize_output("", kind_hint="leak")
+    lsan = (
+        "==42==ERROR: LeakSanitizer: detected memory leaks\n"
+        "\n"
+        "Direct leak of 128 byte(s) in 1 object(s) allocated from:\n"
+        "    #0 0x4a1b2c in malloc /lib/x86_64-linux-gnu/libc.so.6:1\n"
+        "    #1 0x401234 in parse /src/project/src/pkg/parser.c:12:5\n"
+        "\n"
+        "SUMMARY: AddressSanitizer: 128 byte(s) leaked in 1 allocation(s).\n"
+    )
+    crash = normalize_output(lsan)
     assert crash.kind == "leak"
-    assert crash.exception_type == "Leak"
+    assert crash.exception_type == "LeakSanitizer: memory leak"
+    assert crash.message == "memory leak"
+    assert crash.summary == "LeakSanitizer: memory leak"
     assert crash.signature == "leak"
+
+    # Signature is constant for leaks regardless of allocator frames/addresses.
+    other = lsan.replace("0x4a1b2c", "0x7fff00").replace("parser.c:12:5", "other.c:99:1")
+    assert normalize_output(other).signature == "leak"
+
+    hint = normalize_output("", kind_hint="leak")
+    assert hint.kind == "unknown"
+    fallback = normalize_output("", kind_hint="leak", confirmed=True)
+    assert fallback.kind == "leak"
+    assert fallback.signature == "leak"
+    assert fallback.exception_type == "LeakSanitizer: memory leak"
+
+
+def test_fuzz_target_exited_is_unknown_not_signal():
+    output = (
+        "==12== ERROR: libFuzzer: fuzz target exited\n"
+        "SUMMARY: libFuzzer: fuzz target exited\n"
+    )
+    crash = normalize_output(output)
+    assert crash.kind == "unknown"
+    assert crash.exception_type == "FuzzTargetExited"
+    assert crash.message == "fuzz target exited"
+    assert crash.signature.startswith("unknown:FuzzTargetExited:")
+    assert is_reproduced(crash, output=output, exit_code=77) is True
+    assert is_reproduced(crash, output=output, exit_code=0) is False
+
+    # A deadly-signal summary still is a signal.
+    dead = normalize_output("SUMMARY: libFuzzer: deadly signal\n")
+    assert dead.kind == "signal"
+    assert dead.exception_type == "DeadlySignal"
+
+
+def test_reproduced_policy_requires_crash_evidence():
+    output = "INFO: Running with entropic power schedule (0xFF, 100).\nplain log line\n"
+    unknown = normalize_output(output)
+    assert unknown.kind == "unknown"
+    assert is_reproduced(unknown, output=output, exit_code=1) is False
+    assert is_reproduced(unknown, output=output, exit_code=0) is False
+    assert is_reproduced(unknown, output=output, exit_code=-11) is True
+    assert is_reproduced(unknown, output=output, exit_code=0, timed_out=True) is True
+
+    exception = normalize_output(TRACEBACK)
+    assert is_reproduced(exception, output=TRACEBACK, exit_code=0) is True
+
+    # Infrastructure failures are not crashes, even with a traceback in output.
+    infra = (
+        "Traceback (most recent call last):\n"
+        '  File "/src/project/pkg/mod.py", line 1, in <module>\n'
+        "    import target\n"
+        "KeyError: 'x'\n"
+        "fatal: could not import target module\n"
+    )
+    infra_crash = normalize_output(infra)
+    assert infra_crash.kind == "exception"
+    assert is_infra_failure(infra) is True
+    assert is_reproduced(infra_crash, output=infra, exit_code=1) is False
+
+
+def test_fallback_signature_normalizes_volatile_message_parts():
+    def normalized(message: str) -> NormalizedCrash:
+        return normalize_output(
+            f"Traceback (most recent call last):\nKeyError: {message}\n"
+        )
+
+    a = normalized("bad 123")
+    b = normalized("bad 456")
+    assert a.message == "bad 123"  # the human-facing message keeps the number
+    assert a.signature == b.signature
+
+    for left, right in (
+        ("open /tmp/tmpabc123/file", "open /tmp/other/file"),
+        ("open /private/var/folders/ab/cd/T/x", "open /var/folders/zz/yy/T/y"),
+        ("id 1234abcd", "id deadbeef"),
+    ):
+        assert normalized(left).signature == normalized(right).signature
+    assert normalized("id 1234abcd").signature != normalized("id other").signature
+
+
+def test_exception_group_traceback(tmp_path: Path):
+    module = tmp_path / "group_mod.py"
+    module.write_text(
+        "def inner(x):\n"
+        "    if x == 1:\n"
+        "        raise ValueError('bad')\n"
+        "    raise TypeError('worse')\n"
+        "\n"
+        "def outer():\n"
+        "    excs = []\n"
+        "    for i in (1, 2):\n"
+        "        try:\n"
+        "            inner(i)\n"
+        "        except Exception as e:\n"
+        "            excs.append(e)\n"
+        "    raise ExceptionGroup('eg', excs)\n"
+        "\n"
+        "outer()\n",
+        encoding="utf-8",
+    )
+    namespace: dict = {}
+    try:
+        exec(compile(module.read_text(encoding="utf-8"), str(module), "exec"), namespace)
+    except BaseException:
+        output = traceback.format_exc()
+    assert "Exception Group Traceback" in output
+    crash = normalize_output(output, project_root=tmp_path)
+    assert crash.kind == "exception"
+    assert crash.exception_type == "ExceptionGroup"
+    assert crash.message == "eg (2 sub-exceptions)"
+    assert [
+        (f.file, f.line, f.function, f.is_user, f.is_harness)
+        for f in crash.user_frames
+    ] == [
+        ("group_mod.py", 15, "<module>", True, False),
+        ("group_mod.py", 13, "outer", True, False),
+    ]
+    assert crash.signature == (
+        "exception:ExceptionGroup @ group_mod.py:<module>:15 | group_mod.py:outer:13"
+    )
+    assert "Exception Group Traceback" in crash.stack
+    assert "Traceback (most recent call last):" in crash.stack
+    assert "ValueError: bad" in crash.stack
 
 
 def test_signal_fatal_python_error():

@@ -2,10 +2,9 @@ import hashlib
 from pathlib import Path
 
 import pytest
-
 from fakes import FakeBackend, python_crash_output, write_fake_project
+
 from fuzzkit import ci as ci_module
-from fuzzkit.config import FuzzkitConfig, TargetConfig
 from fuzzkit.errors import FuzzkitError
 from fuzzkit.paths import Workspace
 from fuzzkit.runner.stream import ExecResult
@@ -55,6 +54,9 @@ def _seed_crash(
     crash_dir.mkdir(parents=True, exist_ok=True)
     write_json(run_dir / "meta.json", {"run_id": run_id, "kind": "fuzz", "status": "completed"})
     (crash_dir / "input").write_bytes(payload)
+    canonical_dir = workspace.crashes_dir / crash_id
+    canonical_dir.mkdir(parents=True, exist_ok=True)
+    (canonical_dir / "input").write_bytes(payload)
     record = CrashRecord(
         id=crash_id,
         target="decode",
@@ -106,7 +108,7 @@ def _repro_handler(project: Path):
 
 
 def test_ci_skips_target_without_corpus_or_crashes(tmp_path: Path, monkeypatch):
-    project, config, backend = _setup(tmp_path, seeds=False)
+    project, _config, backend = _setup(tmp_path, seeds=False)
     _patch_backend(monkeypatch, backend)
     workspace = Workspace(project)
 
@@ -136,7 +138,7 @@ def test_ci_skips_target_without_corpus_or_crashes(tmp_path: Path, monkeypatch):
 
 
 def test_ci_pass_replays_corpus_crash_inputs_and_marks_fixed(tmp_path: Path, monkeypatch):
-    project, config, backend = _setup(tmp_path)
+    project, _config, backend = _setup(tmp_path)
     _patch_backend(monkeypatch, backend)
     workspace = Workspace(project)
     _seed_crash(workspace, crash_id=ID_A, signature=SIG_A, payload=PAYLOAD_A)
@@ -199,7 +201,7 @@ def test_ci_pass_replays_corpus_crash_inputs_and_marks_fixed(tmp_path: Path, mon
 
 
 def test_ci_failure_reports_regressed_and_new_crashes(tmp_path: Path, monkeypatch):
-    project, config, backend = _setup(tmp_path)
+    project, _config, backend = _setup(tmp_path)
     _patch_backend(monkeypatch, backend)
     workspace = Workspace(project)
     _seed_crash(workspace, crash_id=ID_A, signature=SIG_A, payload=PAYLOAD_A, status="fixed")
@@ -259,7 +261,7 @@ def test_ci_failure_reports_regressed_and_new_crashes(tmp_path: Path, monkeypatc
 
 
 def test_ci_failure_falls_back_to_replaying_known_crashes(tmp_path: Path, monkeypatch):
-    project, config, backend = _setup(tmp_path, seeds=False)
+    project, _config, backend = _setup(tmp_path, seeds=False)
     _patch_backend(monkeypatch, backend)
     workspace = Workspace(project)
     _seed_crash(workspace, crash_id=ID_A, signature=SIG_A, payload=PAYLOAD_A)
@@ -286,7 +288,7 @@ def test_ci_failure_falls_back_to_replaying_known_crashes(tmp_path: Path, monkey
 
 
 def test_ci_failure_without_artifacts_or_known_crashes_explains_error(tmp_path: Path, monkeypatch):
-    project, config, backend = _setup(tmp_path)
+    project, _config, backend = _setup(tmp_path)
     _patch_backend(monkeypatch, backend)
     workspace = Workspace(project)
     # Only a starter seed is in the regression corpus; no known crashes.
@@ -312,8 +314,154 @@ def test_ci_failure_without_artifacts_or_known_crashes_explains_error(tmp_path: 
     assert read_json(outcome.run_dir / "meta.json")["status"] == "failed"
 
 
-def test_ci_validation_errors(tmp_path: Path, monkeypatch):
+def test_ci_pass_leaves_open_crash_with_missing_input_open(tmp_path: Path, monkeypatch):
+    project, _config, backend = _setup(tmp_path)
+    _patch_backend(monkeypatch, backend)
+    workspace = Workspace(project)
+    _seed_crash(workspace, crash_id=ID_A, signature=SIG_A, payload=PAYLOAD_A)
+    # The crash input artifact is missing (canonical cache and run dir).
+    (workspace.crashes_dir / ID_A / "input").unlink()
+    crash_dir = workspace.run_dir("run-old") / f"crash-{ID_A}"
+    (crash_dir / "input").unlink()
+
+    backend.regress_handler = lambda target, corpus_dir, artifacts_dir: ExecResult(
+        exit_code=0, output="Done 1 runs in 0 second(s)", duration=0.02
+    )
+    outcome = ci_module.run_ci(project, backend_name="fake")
+
+    assert outcome.passed is True
+    result = outcome.targets[0]
+    assert result.status == "passed"
+    assert result.known_crash_ids == []
+    assert result.fixed_ids == []
+    stored = CrashIndex(workspace).get(ID_A)
+    assert stored.status == "open"
+    assert stored.fixed_at is None
+
+
+def test_ci_replays_crash_from_canonical_cache_after_restore(tmp_path: Path, monkeypatch):
+    """The GitHub Action caches only ``.fuzzkit/crashes``; CI must still replay."""
+    import shutil
+
     project, config, backend = _setup(tmp_path)
+    _patch_backend(monkeypatch, backend)
+    workspace = Workspace(project)
+    _seed_crash(workspace, crash_id=ID_A, signature=SIG_A, payload=PAYLOAD_A)
+
+    restored = tmp_path / "fresh"
+    restored.mkdir()
+    write_fake_project(restored, workers=1, seed=1, time="5s")
+    shutil.copytree(workspace.crashes_dir, Workspace(restored).crashes_dir)
+    # No .fuzzkit/runs directory at all in the fresh checkout.
+    assert not Workspace(restored).runs_dir.exists()
+
+    fresh_backend = FakeBackend(restored, config)
+    fresh_backend.regress_handler = lambda target, corpus_dir, artifacts_dir: ExecResult(
+        exit_code=0, output="Done 1 runs in 0 second(s)", duration=0.02
+    )
+    monkeypatch.setattr(ci_module, "create_backend", lambda *a, **k: fresh_backend)
+    outcome = ci_module.run_ci(restored, backend_name="fake")
+
+    assert outcome.passed is True
+    result = outcome.targets[0]
+    assert result.known_crash_ids == [ID_A]
+    assert result.fixed_ids == [ID_A]
+    stored = CrashIndex(Workspace(restored)).get(ID_A)
+    assert stored.status == "fixed"
+
+
+def test_ci_skips_oversized_seeds_large_artifacts_and_symlinks(tmp_path: Path, monkeypatch):
+    from fuzzkit.runner.orchestrator import MAX_ARTIFACT_BYTES, MAX_CORPUS_FILE_BYTES
+
+    project, _config, backend = _setup(tmp_path, seeds=False)
+    _patch_backend(monkeypatch, backend)
+    workspace = Workspace(project)
+    _seed_crash(workspace, crash_id=ID_A, signature=SIG_A, payload=PAYLOAD_A)
+
+    seed_dir = workspace.target_corpus_dir("decode")
+    seed_dir.mkdir(parents=True, exist_ok=True)
+    (seed_dir / "small-seed").write_bytes(b"small")
+    (seed_dir / "huge-seed").write_bytes(b"H" * (MAX_CORPUS_FILE_BYTES + 1))
+    outside = tmp_path / "outside-secret"
+    outside.write_bytes(b"secret")
+    (seed_dir / "link-seed").symlink_to(outside)
+
+    seen = {}
+
+    def regress(target, corpus_dir, artifacts_dir):
+        seen["files"] = sorted(p.read_bytes() for p in Path(corpus_dir).iterdir())
+        adir = Path(artifacts_dir)
+        (adir / "crash-ok").write_bytes(PAYLOAD_N)
+        (adir / "notes.txt").write_bytes(b"not an artifact")
+        (adir / "crash-huge").write_bytes(b"Z" * (MAX_ARTIFACT_BYTES + 1))
+        (adir / "crash-link").symlink_to(outside)
+        return ExecResult(
+            exit_code=77, output="SUMMARY: libFuzzer: fuzz target exited", duration=0.05
+        )
+
+    backend.regress_handler = regress
+    backend.repro_handler = _repro_handler(project)
+    outcome = ci_module.run_ci(project, backend_name="fake")
+
+    assert seen["files"] == sorted([PAYLOAD_A, b"small"])
+    assert outcome.passed is False
+    result = outcome.targets[0]
+    assert result.crash_ids == [ID_N]
+    assert result.regressed_ids == []
+    assert backend.repro_calls == [PAYLOAD_N]
+
+
+def test_ci_fallback_ignores_nonzero_exit_without_crash_evidence(tmp_path: Path, monkeypatch):
+    project, _config, backend = _setup(tmp_path, seeds=False)
+    _patch_backend(monkeypatch, backend)
+    workspace = Workspace(project)
+    _seed_crash(workspace, crash_id=ID_A, signature=SIG_A, payload=PAYLOAD_A)
+
+    backend.regress_handler = lambda target, corpus_dir, artifacts_dir: ExecResult(
+        exit_code=1, output="INFO: fuzzing\nplain log line\n", duration=0.03
+    )
+    # The fallback replay exits nonzero but without any crash evidence and
+    # without a signal: it must not be treated as reproduced.
+    backend.repro_handler = lambda target, data: ExecResult(
+        exit_code=1, output="INFO: running target\nlog noise\n", duration=0.01
+    )
+    outcome = ci_module.run_ci(project, backend_name="fake")
+
+    assert outcome.passed is False
+    result = outcome.targets[0]
+    assert result.crash_ids == []
+    assert outcome.crash_ids == []
+    assert CrashIndex(workspace).get(ID_A).status == "open"
+
+
+def test_ci_fallback_ignores_infra_failure_with_traceback(tmp_path: Path, monkeypatch):
+    project, _config, backend = _setup(tmp_path, seeds=False)
+    _patch_backend(monkeypatch, backend)
+    workspace = Workspace(project)
+    _seed_crash(workspace, crash_id=ID_A, signature=SIG_A, payload=PAYLOAD_A)
+
+    backend.regress_handler = lambda target, corpus_dir, artifacts_dir: ExecResult(
+        exit_code=1, output="ERROR: libFuzzer: fuzz target exited", duration=0.03
+    )
+    infra_output = (
+        "Traceback (most recent call last):\n"
+        '  File "/fuzz/harness.py", line 1, in <module>\n'
+        "    import target\n"
+        "ImportError: no module named target\n"
+        "fatal: could not import target module\n"
+    )
+    backend.repro_handler = lambda target, data: ExecResult(
+        exit_code=1, output=infra_output, duration=0.01
+    )
+    outcome = ci_module.run_ci(project, backend_name="fake")
+
+    assert outcome.passed is False
+    assert outcome.crash_ids == []
+    assert outcome.targets[0].crash_ids == []
+
+
+def test_ci_validation_errors(tmp_path: Path, monkeypatch):
+    project, _config, backend = _setup(tmp_path)
     _patch_backend(monkeypatch, backend)
 
     with pytest.raises(FuzzkitError, match="Unknown target 'nope'"):

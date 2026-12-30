@@ -5,9 +5,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from fuzzkit.analyze.candidates import Candidate, Excluded, assign_unique_names, discover
+from fuzzkit.analyze.candidates import (
+    Candidate,
+    Excluded,
+    assign_unique_names,
+    discover,
+)
 from fuzzkit.analyze.harness import generate_harness
-from fuzzkit.analyze.seeds import write_seeds
+from fuzzkit.analyze.seeds import clear_seeds, write_seeds
 from fuzzkit.config import FuzzkitConfig, LimitsConfig, SanitizersConfig, TargetConfig
 from fuzzkit.errors import FuzzkitError
 from fuzzkit.paths import Workspace
@@ -46,14 +51,14 @@ def init_project(
     root = Path(project_dir).resolve()
     if not root.is_dir():
         raise FuzzkitError(f"Project directory does not exist: {root}")
+    if max_targets < 1:
+        raise FuzzkitError("--max-targets must be >= 1")
     workspace = Workspace(root)
     if workspace.config_path.exists() and not force:
         raise FuzzkitError(
             "fuzzkit.yaml already exists. Edit it or re-run with --force to "
             "regenerate the configuration and harnesses."
         )
-    if max_targets < 1:
-        raise FuzzkitError("--max-targets must be >= 1")
 
     candidates, excluded = discover(root, include_excluded=True)
     if not candidates:
@@ -73,6 +78,18 @@ def init_project(
         )
 
     chosen = assign_unique_names(candidates, limit=max_targets)
+    if not force:
+        existing = [
+            f".fuzzkit/targets/{c.name}.py"
+            for c in chosen
+            if (workspace.targets_dir / f"{c.name}.py").exists()
+        ]
+        if existing:
+            raise FuzzkitError(
+                "Existing harnesses would be overwritten: "
+                + ", ".join(existing)
+                + ". Re-run with --force to regenerate them."
+            )
     workspace.targets_dir.mkdir(parents=True, exist_ok=True)
     workspace.fuzzkit_dir.mkdir(parents=True, exist_ok=True)
 
@@ -86,6 +103,8 @@ def init_project(
     seed_map: dict[str, list[str]] = {}
     if with_seeds:
         seed_map = write_seeds(workspace, chosen)
+    elif force:
+        clear_seeds(workspace)
 
     targets: list[TargetConfig] = []
     for candidate in chosen:

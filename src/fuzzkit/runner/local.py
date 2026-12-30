@@ -14,7 +14,7 @@ from typing import Callable
 
 from fuzzkit.config import FuzzkitConfig, TargetConfig
 from fuzzkit.errors import FuzzkitError
-from fuzzkit.runner.stream import Backend, ExecResult, WorkerSpec
+from fuzzkit.runner.stream import Backend, ExecResult, OutputBuffer, WorkerSpec
 
 
 class LocalBackend(Backend):
@@ -81,40 +81,50 @@ class LocalBackend(Backend):
         on_line: Callable[[str], None] | None,
     ) -> ExecResult:
         started = time.monotonic()
-        proc = subprocess.Popen(
-            command,
-            cwd=str(self.project_dir),
-            env=self._env(),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            text=True,
-            bufsize=1,
-            start_new_session=True,
-        )
+        # Check the closed flag and register the child atomically so stop()
+        # cannot miss a process that is starting concurrently.
         with self._lock:
+            if self._closed:
+                raise FuzzkitError("Local backend has been stopped")
+            proc = subprocess.Popen(
+                command,
+                cwd=str(self.project_dir),
+                env=self._env(),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+                start_new_session=True,
+            )
             self._processes.add(proc)
         timed_out = threading.Event()
 
         def _kill() -> None:
-            timed_out.set()
+            # If the process already exited naturally, this is not a timeout.
+            if proc.poll() is not None:
+                return
             try:
                 os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
+                timed_out.set()
+            except ProcessLookupError:
+                return
+            except (PermissionError, OSError):
                 try:
                     proc.kill()
+                    timed_out.set()
                 except OSError:
                     pass
 
         timer = threading.Timer(wait_seconds, _kill)
         timer.daemon = True
         timer.start()
-        lines: list[str] = []
+        output = OutputBuffer()
         try:
             assert proc.stdout is not None
             for line in proc.stdout:
                 line = line.rstrip("\r\n")
-                lines.append(line)
+                line = output.append(line)
                 if on_line is not None:
                     on_line(line)
             try:
@@ -128,7 +138,7 @@ class LocalBackend(Backend):
                 self._processes.discard(proc)
         return ExecResult(
             exit_code=exit_code,
-            output="\n".join(lines),
+            output=output.text(),
             timed_out=timed_out.is_set(),
             duration=time.monotonic() - started,
         )
@@ -182,8 +192,12 @@ class LocalBackend(Backend):
         max_seconds: int = 300,
         artifacts_dir: Path | None = None,
     ) -> ExecResult:
-        cleanup = artifacts_dir is None
-        out_dir = self.make_work_dir("regress-out-") if cleanup else Path(artifacts_dir)
+        if artifacts_dir is not None:
+            out_dir = Path(artifacts_dir)
+            cleanup = False
+        else:
+            out_dir = self.make_work_dir("regress-out-")
+            cleanup = True
         out_dir.mkdir(parents=True, exist_ok=True)
         try:
             command = [
@@ -202,6 +216,7 @@ class LocalBackend(Backend):
 
     def stop(self) -> None:
         with self._lock:
+            self._closed = True
             procs = list(self._processes)
         for proc in procs:
             try:
@@ -211,3 +226,6 @@ class LocalBackend(Backend):
                     proc.kill()
                 except OSError:
                     pass
+
+    def close(self) -> None:
+        self.stop()

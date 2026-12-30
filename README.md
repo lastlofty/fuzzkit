@@ -41,7 +41,7 @@ fuzzkit run --time 10m --workers 4
 fuzzkit report --format all --output ./fuzz-report   # md + html + sarif
 ```
 
-`fuzzkit run` и `fuzzkit ci` возвращают `0` при успехе и `1` при найденных крашах/регрессиях; ошибки конфигурации и использования — код `2`. Отладочные сообщения и прогресс идут в stdout.
+`fuzzkit run` возвращает `1` при найденных крашах, `fuzzkit ci` — `1` при регрессиях; при успехе обе команды возвращают `0`, а ошибки конфигурации и использования — код `2`. Отладочные сообщения и прогресс идут в stdout.
 
 ### Бэкенды
 
@@ -55,7 +55,7 @@ fuzzkit report --format all --output ./fuzz-report   # md + html + sarif
 
 ### GitHub Actions
 
-Composite action в корне репозитория (`action.yml`) ставит fuzzkit, восстанавливает кеш `.fuzzkit/corpus` и `.fuzzkit/crashes`, запускает `fuzzkit ci` и при `report: true` загружает `report.md`/`report.html`/`report.sarif` артефактом. Дополнительно он умеет загружать SARIF в GitHub Code Scanning (`code-scanning: true`) и обновлять комментарий в PR (`comment: true`, по умолчанию):
+Composite action в корне репозитория (`action.yml`) ставит fuzzkit, восстанавливает кеш `.fuzzkit/corpus` и `.fuzzkit/crashes` (включая канонические входы крашей `.fuzzkit/crashes/<id>/input` рядом с `index.json`), запускает `fuzzkit ci` и при `report: true` загружает `report.md`/`report.html`/`report.sarif` артефактом. Основной ключ кеша уникален для каждого запуска (`github.run_id`/`github.run_attempt`), чтобы обновлённые корпус и краши сохранялись, а `restore-keys` с стабильными префиксами подхватывают предыдущий кеш. Дополнительно action умеет загружать SARIF в GitHub Code Scanning (`code-scanning: true`) и обновлять комментарий в PR (`comment: true`, по умолчанию):
 
 ```yaml
 name: Fuzz regression
@@ -80,7 +80,7 @@ jobs:
           comment: "true"
 ```
 
-Входы action: `backend` (`docker`/`local`/`auto`), `target`, `report`, `code-scanning`, `comment`, `python-version`, `working-directory`, `cache`, `cache-key`. Для загрузки SARIF в Code Scanning нужны `security-events: write` и GitHub Advanced Security для приватных репозиториев; для комментария в PR — `pull-requests: write` (шаг комментария не роняет workflow при нехватке прав). Комментарий помечается маркером `<!-- fuzzkit-ci -->` и обновляется на последующих пушах вместо создания нового. Чтобы `ci` реально что-то проверял в CI, корпус и индекс крашей должны быть получены предыдущим `fuzzkit run` и восстановлены из кеша (или закоммичены в вашу ветку/артефакт). Собственный CI проекта (`.github/workflows/ci.yml`) прогоняет unit-тесты и Docker-интеграцию.
+Входы action: `backend` (`docker`/`local`/`auto`), `target`, `report`, `code-scanning`, `comment`, `python-version`, `working-directory`, `cache`, `cache-key`. При `backend: local` или `backend: auto` action устанавливает Atheris. Для проектов в поддиректории (`working-directory`) action передаёт её в `fuzzkit ci --path-prefix`, поэтому URI артефактов в SARIF становятся относительно корня репозитория (а не поддиректории). Для загрузки SARIF в Code Scanning нужны `security-events: write` и GitHub Advanced Security для приватных репозиториев; для комментария в PR — `pull-requests: write` (шаг комментария не роняет workflow при нехватке прав). Комментарий помечается маркером `<!-- fuzzkit-ci -->` и обновляется на последующих пушах вместо создания нового. Чтобы `ci` реально что-то проверял в CI, корпус и индекс крашей должны быть получены предыдущим `fuzzkit run` и восстановлены из кеша (или закоммичены в вашу ветку/артефакт). Собственный CI проекта (`.github/workflows/ci.yml`) прогоняет unit-тесты и Docker-интеграцию.
 
 ---
 
@@ -115,7 +115,7 @@ fuzzkit repro <crash-id>              # повторить конкретный 
 fuzzkit ci                            # быстрая регрессия для GitHub Actions
 ```
 
-Основные флаги: `init [--max-targets N] [--force] [--no-seeds]`, `run [--time 10m] [--workers 4] [--target NAME ...] [--seed N] [--backend auto|docker|local] [--no-minimize]`, `report [--run ID] [--format md|html|all] [--output DIR]`, `repro <crash-id> [--backend ...]`, `ci [--target NAME ...] [--backend ...] [--report]`. У всех команд есть `--project/-p DIR`.
+Основные флаги: `init [--max-targets N] [--force] [--no-seeds]`, `run [--time 10m] [--workers 4] [--target NAME ...] [--seed N] [--backend auto|docker|local] [--no-minimize]`, `report [--run ID] [--format md|html|sarif|all] [--output DIR] [--path-prefix DIR]`, `repro <crash-id> [--backend ...]`, `ci [--target NAME ...] [--backend ...] [--report] [--path-prefix DIR]`. У всех команд есть `--project/-p DIR`.
 
 ### `fuzzkit init`
 
@@ -151,16 +151,16 @@ fuzzkit ci                            # быстрая регрессия для
 ### `fuzzkit report`
 
 - Markdown/HTML-отчёт (`report.md`, `report.html`): динамика покрытия (inline SVG-график), число новых рёбер/веток, найденные краши, стек, превью минимального входа (repr/hex/ascii), время первого появления, таблица известных крашей со статусами.
-- SARIF 2.1.0 (`report.sarif`) для GitHub Code Scanning и других SARIF-потребителей: по одному правилу на краш, `level: error`, локация — верхний пользовательский кадр стека (или файл минимального входа для timeout/OOM), `partialFingerprints.fuzzkitCrashId/v1` = стабильный `crash-id`, свойства запуска (`runId`, `fixedCrashIds`, `regressedCrashIds`). На прошедшем CI-прогоне результаты пусты — Code Scanning закрывает исправленные алерты.
+- SARIF 2.1.0 (`report.sarif`) для GitHub Code Scanning и других SARIF-потребителей: по одному правилу на краш (имя правила обрезается до лимита GitHub в 255 символов, `id` остаётся полным), `level: error`, локация — самый внутренний пользовательский кадр для Python-исключения (в трейсбеке кадры идут от внешнего к внутреннему) или верхний кадр для санитайзеров/сигналов. Небезопасные URI (абсолютные пути, сегменты `.`/`..`, схемы) пропускаются. Для крашей без кадров (timeout/OOM) берётся файл harness (строка 1), а `.fuzzkit/runs/<run>/crash-<id>/input` используется только если harness не указан (каталоги запусков в `.gitignore` и отсутствуют в CI, поэтому путь к harness — стабильный путь в репозитории). `partialFingerprints.fuzzkitCrashId/v1` = стабильный `crash-id` остаётся для других SARIF-потребителей и join'ов; GitHub Code Scanning сопоставляет алерты в первую очередь по `primaryLocationLineHash`, вычисляемому из файла репозитория, и не использует этот кастомный fingerprint для идентичности алертов. Свойства запуска (`runId`, `fixedCrashIds`, `regressedCrashIds`) сохраняются. На прошедшем CI-прогоне результаты пусты — Code Scanning закрывает исправленные алерты.
 - Список «трофеев»: что найдено за прогон, что подтверждено исправленным и что регрессировало.
-- `--run <id>` выбирает запуск (по умолчанию последний), `--format md|html|sarif|all`, `--output <dir>`.
+- `--run <id>` выбирает запуск (по умолчанию последний), `--format md|html|sarif|all`, `--output <dir>`, `--path-prefix <dir>` (префикс URI артефактов в SARIF, чтобы пути были относительно корня репозитория, если проект лежит в поддиректории).
 
 ### `fuzzkit ci`
 
 - Прогоняет сохранённый корпус, все известные краш-входы и стартовые seed'ы за короткое время (`-runs=0`, один вызов libFuzzer на цель; при падении без артефактов — fallback-повтор краш-входов по одному).
 - Падает с понятным сообщением, кодом `1` и артефактами, если краш вернулся; при прохождении помечает открытые краши как `fixed` (`fixed_at = run_id`), а при повторном появлении исправленного краша помечает его `regressed`.
-- Пишет полноценный запуск `kind: "ci"` с `meta.json`/`stats.json`; `--report` дополнительно рендерит Markdown/HTML/SARIF.
-- Кеширует корпус и индекс крашей между запусками GitHub Actions.
+- Пишет полноценный запуск `kind: "ci"` с `meta.json`/`stats.json`; `--report` дополнительно рендерит Markdown/HTML/SARIF (`--path-prefix` задаёт префикс URI в SARIF для проектов в поддиректории).
+- Кеширует корпус и краши через GitHub Actions: в `.fuzzkit/crashes` лежат `index.json` и канонические входы `.fuzzkit/crashes/<id>/input`; основной ключ кеша action уникален для каждого запуска, а `restore-keys` используют стабильные префиксы.
 - Готовый composite action: `uses: lastlofty/fuzzkit@v1` (см. раздел «GitHub Actions» выше).
 
 ---

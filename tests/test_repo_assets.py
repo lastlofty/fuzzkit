@@ -38,6 +38,46 @@ def test_action_manifest_is_composite_and_wires_reports_and_code_scanning():
     assert "fuzzkit-report.sarif" in text
     assert "<!-- fuzzkit-ci -->" in text
 
+    # Atheris is needed for both local and auto backends.
+    atheris_step = next(
+        step for step in steps if "atheris" in str(step.get("run", "")).lower()
+    )
+    atheris_if = str(atheris_step.get("if", ""))
+    assert "inputs.backend == 'local'" in atheris_if
+    assert "inputs.backend == 'auto'" in atheris_if
+
+    # The cache primary key is unique per run so updated corpus/crash inputs
+    # are saved; restore-keys keep stable prefixes.
+    cache_step = next(
+        step for step in steps if str(step.get("uses", "")).startswith("actions/cache@")
+    )
+    cache_with = cache_step["with"]
+    primary_key = str(cache_with["key"])
+    assert "${{ github.run_id }}" in primary_key
+    assert "${{ github.run_attempt }}" in primary_key
+    assert primary_key.endswith("${{ github.run_id }}-${{ github.run_attempt }}")
+    assert primary_key.index("hashFiles") < primary_key.index("github.run_id")
+    cache_paths = str(cache_with["path"])
+    assert ".fuzzkit/corpus" in cache_paths
+    assert ".fuzzkit/crashes" in cache_paths
+    assert ".fuzzkit/runs" not in cache_paths
+    restore_keys = str(cache_with["restore-keys"])
+    assert "fuzzkit-${{ runner.os }}-${{ inputs.cache-key }}-" in restore_keys
+    assert "fuzzkit-${{ runner.os }}-" in restore_keys
+
+    # Subdirectory projects pass their working directory as a SARIF URI prefix.
+    assert "--path-prefix" in text
+    assert "FUZZKIT_PATH_PREFIX: ${{ inputs.working-directory }}" in text
+
+    # Report collection/upload and SARIF upload must run even when ci exits 1.
+    collect_step = next(step for step in steps if step.get("id") == "reports")
+    assert "always()" in str(collect_step.get("if", ""))
+    for use_prefix in ("actions/upload-artifact@", "github/codeql-action/upload-sarif@"):
+        upload_step = next(
+            step for step in steps if str(step.get("uses", "")).startswith(use_prefix)
+        )
+        assert "always()" in str(upload_step.get("if", ""))
+
     # The PR comment step must not break builds when pull-requests: write is absent.
     comment_step = next(
         step for step in steps if str(step.get("uses", "")).startswith("actions/github-script@")

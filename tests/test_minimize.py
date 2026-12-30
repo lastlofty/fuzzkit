@@ -1,5 +1,7 @@
 from dataclasses import dataclass
 
+import pytest
+
 from fuzzkit.triage.minimize import ddmin, minimize_input
 
 
@@ -85,9 +87,49 @@ def test_ddmin_respects_max_seconds_with_fake_clock():
     assert attempts <= 3
 
 
+def test_ddmin_caches_duplicate_candidates():
+    calls: list[bytes] = []
+
+    def test(candidate: bytes) -> bool:
+        calls.append(candidate)
+        return False
+
+    best, attempts, stopped = ddmin(b"AAAA", test, max_attempts=100)
+    assert best == b"AAAA"
+    # Only the two unique candidates are ever replayed.
+    assert calls == [b"AA", b"AAA"]
+    assert attempts == 2
+    assert stopped is False
+
+
+def test_ddmin_cache_hits_do_not_consume_time_budget():
+    now = [0.0]
+    calls: list[bytes] = []
+
+    def clock() -> float:
+        return now[0]
+
+    def test(candidate: bytes) -> bool:
+        calls.append(candidate)
+        now[0] += 0.4
+        return False
+
+    _best, attempts, stopped = ddmin(
+        b"AAAAAAAA", test, max_attempts=100, max_seconds=1.0, clock=clock
+    )
+    # Unique candidates: b"AAAA", b"AAAAAA", b"AAAAAAA".  The duplicate
+    # candidates are cache hits: they must not call test, advance the clock or
+    # eat the time budget (which would otherwise report stopped_early=True).
+    assert calls == [b"AAAA", b"AAAAAA", b"AAAAAAA"]
+    assert attempts == 3
+    assert stopped is False
+    assert now[0] == pytest.approx(1.2)
+
+
 @dataclass
 class FakeCrash:
     signature: str
+    token: int = 0
 
 
 def test_minimize_input_preserves_signature():
@@ -123,6 +165,7 @@ def test_minimize_input_rejects_different_signature():
     assert result.confirmed is False
     assert result.minimized is False
     assert result.data == data
+    assert result.final_crash is None
 
 
 def test_minimize_input_never_crashes():
@@ -134,6 +177,33 @@ def test_minimize_input_never_crashes():
     assert result.data == b"abcdef"
     assert result.minimized is False
     assert result.confirmed is False
+    assert result.final_crash is None
+
+
+def test_minimize_input_exposes_final_confirming_crash():
+    calls: list[bytes] = []
+    crashes: list[FakeCrash] = []
+
+    def check(candidate: bytes):
+        calls.append(candidate)
+        if b"\xff" not in candidate:
+            return None
+        crash = FakeCrash("sig-A", token=len(crashes))
+        crashes.append(crash)
+        return crash
+
+    result = minimize_input(
+        b"xx\xffyy",
+        check,
+        original_signature="sig-A",
+        max_attempts=100,
+        max_seconds=10,
+    )
+    assert result.data == b"\xff"
+    assert result.minimized is True
+    assert result.confirmed is True
+    assert result.final_crash is crashes[-1]
+    assert calls[-1] == b"\xff"
 
 
 def test_minimize_input_noop_for_small_input():

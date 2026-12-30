@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 import yaml
@@ -13,6 +14,26 @@ from fuzzkit.util import parse_duration, parse_size
 
 SUPPORTED_VERSION = 1
 SUPPORTED_INPUTS = ("bytes", "str")
+
+
+def _check_relative_path(value: Any, label: str) -> str:
+    """Reject absolute paths, drive letters and ``..`` traversal."""
+    if not isinstance(value, str) or not value.strip():
+        raise FuzzkitError(f"{label} must be a non-empty relative path")
+    normalized = value.replace("\\", "/")
+    posix = PurePosixPath(normalized)
+    windows = PureWindowsPath(value)
+    if (
+        posix.is_absolute()
+        or windows.is_absolute()
+        or bool(windows.drive)
+        or ".." in posix.parts
+    ):
+        raise FuzzkitError(
+            f"{label} must be a relative path inside the project directory, "
+            f"got {value!r}"
+        )
+    return value
 
 
 @dataclass
@@ -41,11 +62,17 @@ class TargetConfig:
         return self.symbol.rsplit(".", 1)[-1]
 
     def validate(self) -> None:
-        if not self.name or not self.name.replace("_", "").replace("-", "").isalnum():
+        if (
+            not isinstance(self.name, str)
+            or not self.name
+            or not self.name.replace("_", "").replace("-", "").isalnum()
+        ):
             raise FuzzkitError(
                 f"Target name {self.name!r} must be a non-empty identifier "
                 "(letters, digits, '_' or '-')"
             )
+        if not isinstance(self.entry, str) or not isinstance(self.harness, str):
+            raise FuzzkitError(f"Target {self.name!r}: entry and harness must be strings")
         if ":" not in self.entry or self.entry.startswith(":") or self.entry.endswith(":"):
             raise FuzzkitError(
                 f"Target {self.name!r}: entry must look like 'package.module:function' "
@@ -62,15 +89,24 @@ class TargetConfig:
             )
         if not self.harness:
             raise FuzzkitError(f"Target {self.name!r}: harness path is required")
-        if Path(self.harness).is_absolute():
+        _check_relative_path(self.harness, f"Target {self.name!r}: harness")
+        if not isinstance(self.seeds, list) or not all(
+            isinstance(seed, str) for seed in self.seeds
+        ):
             raise FuzzkitError(
-                f"Target {self.name!r}: harness must be a relative path, got {self.harness!r}"
+                f"Target {self.name!r}: seeds must be a list of relative paths"
             )
+        for seed in self.seeds:
+            _check_relative_path(seed, f"Target {self.name!r}: seed")
         if self.input not in SUPPORTED_INPUTS:
             raise FuzzkitError(
                 f"Target {self.name!r}: input must be one of {SUPPORTED_INPUTS}, got {self.input!r}"
             )
-        if not isinstance(self.timeout_seconds, int) or self.timeout_seconds <= 0:
+        if (
+            isinstance(self.timeout_seconds, bool)
+            or not isinstance(self.timeout_seconds, int)
+            or self.timeout_seconds <= 0
+        ):
             raise FuzzkitError(
                 f"Target {self.name!r}: timeout_seconds must be a positive integer"
             )
@@ -98,18 +134,27 @@ class TargetConfig:
         missing = [k for k in ("name", "entry", "harness") if not data.get(k)]
         if missing:
             raise FuzzkitError(f"Target is missing required fields: {', '.join(missing)}")
-        seeds = data.get("seeds") or []
-        if isinstance(seeds, str):
+        for key in ("name", "entry", "harness"):
+            if not isinstance(data[key], str):
+                raise FuzzkitError(f"Target field {key!r} must be a string")
+        seeds = data.get("seeds")
+        if seeds is None:
+            seeds = []
+        if not isinstance(seeds, list) or not all(isinstance(s, str) for s in seeds):
             raise FuzzkitError(
-                f"Target {data['name']!r}: seeds must be a list of paths, not a string"
+                f"Target {data['name']!r}: seeds must be a list of paths"
             )
+        input_kind = data.get("input", "bytes")
+        if not isinstance(input_kind, str):
+            raise FuzzkitError(f"Target {data['name']!r}: input must be a string")
+        timeout = data.get("timeout_seconds", 30)
         target = cls(
-            name=str(data["name"]),
-            entry=str(data["entry"]),
-            harness=str(data["harness"]),
-            input=str(data.get("input", "bytes")),
-            seeds=[str(s) for s in seeds],
-            timeout_seconds=int(data.get("timeout_seconds", 30)),
+            name=data["name"],
+            entry=data["entry"],
+            harness=data["harness"],
+            input=input_kind,
+            seeds=list(seeds),
+            timeout_seconds=timeout,
         )
         target.validate()
         return target
@@ -132,8 +177,17 @@ class LimitsConfig:
         return parse_size(self.memory, field="limits.memory")
 
     def validate(self) -> None:
-        if isinstance(self.cpus, bool) or not isinstance(self.cpus, (int, float)) or self.cpus <= 0:
+        if (
+            isinstance(self.cpus, bool)
+            or not isinstance(self.cpus, (int, float))
+            or not math.isfinite(self.cpus)
+            or self.cpus <= 0
+        ):
             raise FuzzkitError(f"limits.cpus must be a positive number, got {self.cpus!r}")
+        if not isinstance(self.memory, str):
+            raise FuzzkitError(f"limits.memory must be a string like '512m', got {self.memory!r}")
+        if not isinstance(self.time, str):
+            raise FuzzkitError(f"limits.time must be a string like '10m', got {self.time!r}")
         parse_size(self.memory, field="limits.memory")
         parse_duration(self.time, field="limits.time")
         if isinstance(self.workers, bool) or not isinstance(self.workers, int) or self.workers < 1:
@@ -162,8 +216,8 @@ class LimitsConfig:
             raise FuzzkitError(f"limits: unknown fields {sorted(unknown)}")
         limits = cls(
             cpus=data.get("cpus", 2.0),
-            memory=str(data.get("memory", "1g")),
-            time=str(data.get("time", "10m")),
+            memory=data.get("memory", "1g"),
+            time=data.get("time", "10m"),
             workers=data.get("workers", 4),
             seed=data.get("seed"),
         )
@@ -191,7 +245,7 @@ class SanitizersConfig:
         unknown = set(data) - {"asan", "ubsan"}
         if unknown:
             raise FuzzkitError(f"sanitizers: unknown fields {sorted(unknown)}")
-        cfg = cls(asan=bool(data.get("asan", False)), ubsan=bool(data.get("ubsan", False)))
+        cfg = cls(asan=data.get("asan", False), ubsan=data.get("ubsan", False))
         cfg.validate()
         return cfg
 
@@ -271,7 +325,7 @@ class FuzzkitConfig:
             raise FuzzkitError("fuzzkit.yaml: targets must be a list")
         cfg = cls(
             version=data.get("version", SUPPORTED_VERSION),
-            python=str(data.get("python", "3.12")),
+            python=data.get("python", "3.12"),
             targets=[TargetConfig.from_dict(t) for t in raw_targets],
             limits=LimitsConfig.from_dict(data.get("limits")),
             sanitizers=SanitizersConfig.from_dict(data.get("sanitizers")),
@@ -286,7 +340,11 @@ class FuzzkitConfig:
                 f"{path} not found. Run `fuzzkit init` first to create it."
             )
         try:
-            data = yaml.safe_load(path.read_text(encoding="utf-8"))
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise FuzzkitError(f"Could not read {path}: {exc}") from exc
+        try:
+            data = yaml.safe_load(text)
         except yaml.YAMLError as exc:
             raise FuzzkitError(f"Could not parse {path}: {exc}") from exc
         if data is None:

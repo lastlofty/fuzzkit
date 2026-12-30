@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
@@ -27,6 +27,40 @@ _DONE_RE = re.compile(
 )
 _SIZE_UNITS = {"b": 1, "": 1, "kb": 1024, "mb": 1024**2, "gb": 1024**3}
 
+MAX_LOG_LINE_CHARS = 4096
+MAX_CAPTURED_LINES = 20_000
+MAX_CAPTURED_CHARS = 1_000_000
+
+
+def clip_log_line(line: str) -> str:
+    if len(line) <= MAX_LOG_LINE_CHARS:
+        return line
+    return line[:MAX_LOG_LINE_CHARS] + " ...[truncated]"
+
+
+class OutputBuffer:
+    """Bounded line buffer for untrusted worker output."""
+
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+        self._chars = 0
+
+    def append(self, line: str) -> str:
+        clipped = clip_log_line(line)
+        if (
+            len(self.lines) >= MAX_CAPTURED_LINES
+            or self._chars + len(clipped) + 1 > MAX_CAPTURED_CHARS
+        ):
+            if not self.lines or self.lines[-1] != "...[output truncated]":
+                self.lines.append("...[output truncated]")
+            return clipped
+        self.lines.append(clipped)
+        self._chars += len(clipped) + 1
+        return clipped
+
+    def text(self) -> str:
+        return "\n".join(self.lines)
+
 
 def _to_bytes(value: str, unit: str) -> int:
     return int(int(value) * _SIZE_UNITS.get(unit.lower(), 1))
@@ -47,6 +81,13 @@ class WorkerLogParser:
         self.max_corp_size = 0
         self.max_eps = 0
         self.last_eps = 0
+        self.total_execs = 0
+        self.total_new_units = 0.0
+        self.max_peak_rss = 0.0
+        self._attempt_active = False
+        self._attempt_progress_max = 0
+        self._exec_offset = 0
+        self._attempt_avg_eps = 0.0
         self._line_count = 0
         self._max_timeline = max_timeline
         self._last_cov = 0
@@ -55,11 +96,46 @@ class WorkerLogParser:
         self._last_size = 0
         self._last_eps = 0
 
+    def start_attempt(self) -> None:
+        """Mark the boundary before a new worker (re)start."""
+        if self._attempt_active:
+            self.finish_attempt()
+        self._attempt_active = True
+
+    def _current_attempt_execs(self) -> int:
+        estimate = self._attempt_progress_max
+        if "number_of_executed_units" in self.stats:
+            estimate = max(estimate, int(self.stats["number_of_executed_units"]))
+        if self.done_runs is not None:
+            estimate = max(estimate, self.done_runs)
+        return estimate
+
+    def finish_attempt(self) -> None:
+        """Accumulate this attempt's final stats instead of overwriting them."""
+        attempt_execs = self._current_attempt_execs()
+        self.total_execs += attempt_execs
+        self._exec_offset += attempt_execs
+        self.max_execs = max(self.max_execs, self.total_execs)
+        if "new_units_added" in self.stats:
+            self.total_new_units += self.stats["new_units_added"]
+        if "peak_rss_mb" in self.stats:
+            self.max_peak_rss = max(self.max_peak_rss, self.stats["peak_rss_mb"])
+        avg = self.stats.get("average_exec_per_sec")
+        if avg:
+            self._attempt_avg_eps = max(self._attempt_avg_eps, avg)
+        self.stats = {}
+        self.done_runs = None
+        self.done_seconds = None
+        self._attempt_progress_max = 0
+        self._attempt_active = False
+
     def feed(self, line: str, elapsed: float) -> None:
         self._line_count += 1
         m = _PROGRESS_RE.match(line.strip())
         if m:
-            execs = int(m.group("execs"))
+            execs_in_attempt = int(m.group("execs"))
+            execs = self._exec_offset + execs_in_attempt
+            self._attempt_progress_max = max(self._attempt_progress_max, execs_in_attempt)
             rest = m.group("rest")
             cov_m = _FIELD_PATTERNS["cov"].search(rest)
             ft_m = _FIELD_PATTERNS["ft"].search(rest)
@@ -121,17 +197,16 @@ class WorkerLogParser:
 
     @property
     def execs(self) -> int:
-        if "number_of_executed_units" in self.stats:
-            return int(self.stats["number_of_executed_units"])
-        if self.done_runs is not None:
-            return max(self.done_runs, self.max_execs)
-        return self.max_execs
+        return self.total_execs + self._current_attempt_execs()
 
     def exec_per_sec_with(self, duration: float | None = None) -> int:
         if self.max_eps:
             return self.max_eps
-        if "average_exec_per_sec" in self.stats and self.stats["average_exec_per_sec"]:
-            return int(self.stats["average_exec_per_sec"])
+        average = self.stats.get("average_exec_per_sec")
+        if average:
+            return int(average)
+        if self._attempt_avg_eps:
+            return int(self._attempt_avg_eps)
         if self.done_runs is not None and self.done_seconds:
             return int(self.done_runs / max(self.done_seconds, 1))
         if duration and duration > 0:
@@ -152,6 +227,16 @@ class WorkerLogParser:
                 {**point, "exec_per_sec": eps} if point["exec_per_sec"] == 0 else point
                 for point in timeline
             ]
+        peak_values = [
+            value
+            for value in (self.max_peak_rss, self.stats.get("peak_rss_mb"))
+            if value is not None
+        ]
+        peak_rss = max(peak_values) if peak_values else None
+        if self.total_new_units or "new_units_added" in self.stats:
+            new_units: float | None = self.total_new_units + self.stats.get("new_units_added", 0.0)
+        else:
+            new_units = None
         return {
             "execs": self.execs,
             "cov": self.max_cov,
@@ -159,8 +244,8 @@ class WorkerLogParser:
             "exec_per_sec": eps,
             "corpus_entries": self.max_corp_entries,
             "corpus_bytes": self.max_corp_size,
-            "peak_rss_mb": self.stats.get("peak_rss_mb"),
-            "new_units_added": self.stats.get("new_units_added"),
+            "peak_rss_mb": peak_rss,
+            "new_units_added": new_units,
             "timeline": timeline,
         }
 
@@ -192,11 +277,12 @@ class Backend:
 
     name: str = "base"
 
-    def __init__(self, project_dir: Path, config) -> None:  # noqa: ANN001 - FuzzkitConfig
+    def __init__(self, project_dir: Path, config) -> None:
         self.project_dir = Path(project_dir).resolve()
         self.config = config
         self.work_root = self.project_dir / ".fuzzkit" / ".work"
         self._log: Callable[[str], None] | None = None
+        self._closed = False
 
     # -- lifecycle -----------------------------------------------------
     def prepare(self, log: Callable[[str], None] | None = None) -> None:  # pragma: no cover

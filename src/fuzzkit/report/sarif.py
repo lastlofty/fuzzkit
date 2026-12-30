@@ -6,6 +6,7 @@ import json
 from urllib.parse import quote
 
 from fuzzkit import __version__
+from fuzzkit.errors import FuzzkitError
 
 SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
 SARIF_VERSION = "2.1.0"
@@ -13,19 +14,53 @@ TOOL_URI = "https://github.com/lastlofty/fuzzkit"
 FINGERPRINT_KEY = "fuzzkitCrashId/v1"
 
 
-def _safe_relative_uri(path: object) -> str | None:
+def normalize_path_prefix(path_prefix: str | None) -> str | None:
+    """Validate and normalize a repository-relative SARIF path prefix."""
+    if path_prefix is None:
+        return None
+    if not isinstance(path_prefix, str):
+        raise FuzzkitError("--path-prefix must be a relative directory path")
+    normalized = path_prefix.strip().replace("\\", "/")
+    if normalized in ("", "."):
+        return None
+    if normalized.startswith("/") or ":" in normalized.split("/", 1)[0]:
+        raise FuzzkitError(
+            f"Invalid --path-prefix {path_prefix!r}: must be a relative repository path"
+        )
+    normalized = normalized.strip("/")
+    if normalized in ("", "."):
+        return None
+    parts = normalized.split("/")
+    if any(part in (".", "..") for part in parts):
+        raise FuzzkitError(
+            f"Invalid --path-prefix {path_prefix!r}: '.' and '..' segments are not allowed"
+        )
+    return normalized
+
+
+def _safe_relative_uri(path: object, path_prefix: str | None = None) -> str | None:
     """Return a percent-encoded repository-relative URI, or None if unsafe."""
     if not isinstance(path, str) or not path:
         return None
     normalized = path.replace("\\", "/")
-    if normalized.startswith(("/", "../")) or "/../" in normalized:
+    if path_prefix:
+        normalized = f"{path_prefix}/{normalized}"
+    if normalized.startswith("/"):
         return None
-    if ":" in normalized.split("/", 1)[0]:
+    segments = normalized.split("/")
+    if any(segment in (".", "..") for segment in segments):
+        return None
+    if ":" in segments[0]:
         return None
     return quote(normalized, safe="/._-~")
 
 
-def _crashing_location(crash: dict, run_id: str) -> dict:
+def _crashing_location(
+    crash: dict,
+    run_id: str,
+    harnesses: dict[str, str],
+    path_prefix: str | None = None,
+) -> dict:
     frames = crash.get("frames") or []
     candidates = [
         frame
@@ -35,11 +70,17 @@ def _crashing_location(crash: dict, run_id: str) -> dict:
         and isinstance(frame.get("line"), int)
         and frame.get("line", 0) >= 1
     ]
-    # Prefer the top user frame; fall back to any non-harness frame.
-    candidates.sort(key=lambda frame: 0 if frame.get("is_user") else 1)
+    if str(crash.get("kind") or "") == "exception":
+        # Python tracebacks are stored outermost -> innermost; the failing user
+        # frame is the last one.  Reverse the frames first.
+        candidates.reverse()
+        candidates.sort(key=lambda frame: 0 if frame.get("is_user") else 1)
+    else:
+        # Sanitizer/signal stacks are crash-frame-first; prefer the top user frame.
+        candidates.sort(key=lambda frame: 0 if frame.get("is_user") else 1)
 
     for frame in candidates:
-        uri = _safe_relative_uri(frame.get("file"))
+        uri = _safe_relative_uri(frame.get("file"), path_prefix)
         if uri:
             return {
                 "physicalLocation": {
@@ -54,12 +95,31 @@ def _crashing_location(crash: dict, run_id: str) -> dict:
                 ],
             }
 
+    # Frame-less crashes (timeouts, OOMs) have no failing source line.  Point
+    # at the target harness rather than the run-specific crash artifact:
+    # GitHub Code Scanning computes its primaryLocationLineHash from a file
+    # in the repository, and a stable path keeps alerts attached across runs.
+    target = str(crash.get("target") or "")
+    harness_uri = _safe_relative_uri(harnesses.get(target), path_prefix)
+    if harness_uri:
+        return {
+            "physicalLocation": {
+                "artifactLocation": {"uri": harness_uri},
+                "region": {"startLine": 1},
+            }
+        }
+
     crash_id = str(crash.get("id", "unknown"))
+    fallback_uri = _safe_relative_uri(f".fuzzkit/runs/{run_id}/crash-{crash_id}/input", path_prefix)
+    if fallback_uri is None:
+        fallback_uri = (
+            f"{path_prefix}/.fuzzkit/runs/crash/input"
+            if path_prefix
+            else ".fuzzkit/runs/crash/input"
+        )
     return {
         "physicalLocation": {
-            "artifactLocation": {
-                "uri": f".fuzzkit/runs/{run_id}/crash-{crash_id}/input",
-            },
+            "artifactLocation": {"uri": fallback_uri},
             "region": {"startLine": 1},
         }
     }
@@ -71,13 +131,15 @@ def _rule(crash: dict, crash_id: str) -> dict:
     kind = str(crash.get("kind") or "crash")
     return {
         "id": f"fuzzkit/{target}/{crash_id}",
-        "name": f"Fuzzkit_{target}_{crash_id}".replace("-", "_"),
+        # GitHub Code Scanning limits rule names to 255 characters.
+        "name": f"Fuzzkit_{target}_{crash_id}".replace("-", "_")[:255],
+        # GitHub Code Scanning limits these strings to 1024 characters each.
         "shortDescription": {"text": summary[:1024]},
         "fullDescription": {
             "text": (
-                f"Fuzzkit found a {kind} in target {target} "
-                f"(signature: {crash.get('signature', '')})."
-            )[:4096]
+                f"Fuzzkit detected a crash in target {target} "
+                f"(kind: {kind}; signature: {crash.get('signature', '')})."
+            )[:1024]
         },
         "help": {
             "text": (
@@ -110,7 +172,14 @@ def _message(crash: dict, crash_id: str) -> str:
     return "\n".join(lines)
 
 
-def _result(crash: dict, crash_id: str, rule_index: int, ctx: dict) -> dict:
+def _result(
+    crash: dict,
+    crash_id: str,
+    rule_index: int,
+    ctx: dict,
+    harnesses: dict[str, str],
+    path_prefix: str | None = None,
+) -> dict:
     run_id = str(ctx["run_id"])
     target = str(crash.get("target") or "target")
     properties = {
@@ -129,17 +198,23 @@ def _result(crash: dict, crash_id: str, rule_index: int, ctx: dict) -> dict:
         "kind": "fail",
         "level": "error",
         "message": {"text": _message(crash, crash_id)},
-        "locations": [_crashing_location(crash, run_id)],
+        "locations": [_crashing_location(crash, run_id, harnesses, path_prefix)],
         "partialFingerprints": {FINGERPRINT_KEY: crash_id},
         "properties": properties,
     }
 
 
-def render_sarif(ctx: dict) -> str:
+def render_sarif(ctx: dict, *, path_prefix: str | None = None) -> str:
     """Render report context *ctx* as a SARIF 2.1.0 document."""
+    prefix = normalize_path_prefix(path_prefix)
     rules: list[dict] = []
     rule_indices: dict[str, int] = {}
     results: list[dict] = []
+    harnesses = {
+        str(target.get("name")): str(target.get("harness"))
+        for target in ctx.get("targets") or []
+        if isinstance(target, dict) and target.get("name") and target.get("harness")
+    }
 
     seen: set[str] = set()
     for crash in ctx.get("crashes") or []:
@@ -151,7 +226,9 @@ def render_sarif(ctx: dict) -> str:
         if rule_id not in rule_indices:
             rule_indices[rule_id] = len(rules)
             rules.append(_rule(crash, crash_id))
-        results.append(_result(crash, crash_id, rule_indices[rule_id], ctx))
+        results.append(
+            _result(crash, crash_id, rule_indices[rule_id], ctx, harnesses, prefix)
+        )
 
     status = str(ctx.get("status") or "unknown")
     run = {
@@ -181,4 +258,10 @@ def render_sarif(ctx: dict) -> str:
     return json.dumps(document, indent=2, ensure_ascii=False) + "\n"
 
 
-__all__ = ["FINGERPRINT_KEY", "SARIF_SCHEMA", "SARIF_VERSION", "render_sarif"]
+__all__ = [
+    "FINGERPRINT_KEY",
+    "SARIF_SCHEMA",
+    "SARIF_VERSION",
+    "normalize_path_prefix",
+    "render_sarif",
+]

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import os
 import secrets
 import shutil
 import time
@@ -15,17 +14,27 @@ from pathlib import Path
 from typing import Callable
 
 from fuzzkit import __version__
-from fuzzkit.config import FuzzkitConfig, TargetConfig
+from fuzzkit.config import FuzzkitConfig
 from fuzzkit.errors import FuzzkitError
 from fuzzkit.paths import Workspace
 from fuzzkit.runner.factory import create_backend
-from fuzzkit.runner.stream import Backend, ExecResult, WorkerLogParser, WorkerSpec
+from fuzzkit.runner.stream import (
+    Backend,
+    ExecResult,
+    OutputBuffer,
+    WorkerLogParser,
+    WorkerSpec,
+)
 from fuzzkit.triage.dedupe import CrashIndex, CrashRecord
-from fuzzkit.triage.normalize import NormalizedCrash, normalize_output
-from fuzzkit.triage.triage import RawCrash, kind_hint_from_name, triage_raw_crashes
+from fuzzkit.triage.normalize import NormalizedCrash, is_reproduced, normalize_output
+from fuzzkit.triage.triage import (
+    RawCrash,
+    is_artifact_name,
+    kind_hint_from_name,
+    triage_raw_crashes,
+)
 from fuzzkit.util import (
     human_duration,
-    parse_duration,
     prepare_writable_dir,
     random_token,
     sha256_hex,
@@ -34,6 +43,20 @@ from fuzzkit.util import (
 )
 
 Log = Callable[[str], None]
+
+MAX_ARTIFACT_BYTES = 16 * 1024 * 1024
+MAX_CORPUS_FILE_BYTES = 4 * 1024 * 1024
+MAX_OUT_FILES_PER_ATTEMPT = 256
+SEED_MODULUS = 2**31 - 2  # libFuzzer treats -seed=0 as "pick a random seed"
+
+
+def _normalize_seed(value: int) -> int:
+    """Map any integer seed into the strictly positive libFuzzer range."""
+    return (int(value) - 1) % SEED_MODULUS + 1
+
+
+def _derive_seed(seed: int, offset: int = 0) -> int:
+    return (seed - 1 + offset) % SEED_MODULUS + 1
 
 
 def new_run_id() -> str:
@@ -63,7 +86,11 @@ def _content_name(data: bytes) -> str:
 def _iter_corpus_files(directory: Path) -> list[Path]:
     if not directory.is_dir():
         return []
-    return sorted(p for p in directory.iterdir() if p.is_file() and not p.name.startswith("."))
+    return sorted(
+        p
+        for p in directory.iterdir()
+        if p.is_file() and not p.is_symlink() and not p.name.startswith(".")
+    )
 
 
 def _copy_corpus(source: Path, destination: Path) -> int:
@@ -71,8 +98,12 @@ def _copy_corpus(source: Path, destination: Path) -> int:
     added = 0
     for path in _iter_corpus_files(source):
         try:
+            if path.stat().st_size > MAX_CORPUS_FILE_BYTES:
+                continue
             data = path.read_bytes()
         except OSError:
+            continue
+        if len(data) > MAX_CORPUS_FILE_BYTES:
             continue
         name = _content_name(data)
         target = destination / name
@@ -91,9 +122,14 @@ def _seed_corpus_from_files(destination: Path, files: list[Path], log: Log) -> i
             log(f"  ! seed file not found: {path}")
             continue
         try:
+            if path.stat().st_size > MAX_CORPUS_FILE_BYTES:
+                log(f"  ! seed file is too large (skipped): {path}")
+                continue
             data = path.read_bytes()
         except OSError as exc:
             log(f"  ! cannot read seed {path}: {exc}")
+            continue
+        if len(data) > MAX_CORPUS_FILE_BYTES:
             continue
         target = destination / _content_name(data)
         if not target.exists():
@@ -108,10 +144,11 @@ def _prepare_worker_corpus(
     if corpus_dir.exists():
         shutil.rmtree(corpus_dir)
     prepare_writable_dir(corpus_dir)
-    copied = _copy_corpus(accumulated, corpus_dir) if accumulated.is_dir() else 0
-    if copied == 0 and seed_files:
-        _seed_corpus_from_files(corpus_dir, seed_files, log)
-    elif seed_files and not accumulated.is_dir():
+    if accumulated.is_dir():
+        _copy_corpus(accumulated, corpus_dir)
+    # Always merge configured seeds as well: seeds added after the persistent
+    # corpus was created must still seed new worker corpora.
+    if seed_files:
         _seed_corpus_from_files(corpus_dir, seed_files, log)
 
 
@@ -136,7 +173,7 @@ def _run_worker(
     the remaining time; artifacts are archived after every attempt.
     """
     parser = WorkerLogParser()
-    lines: list[str] = []
+    lines = OutputBuffer()
     raw_crashes: list[RawCrash] = []
     started = time.monotonic()
     archive_dir = run_dir / "raw" / spec.target.name
@@ -145,29 +182,34 @@ def _run_worker(
     error: str | None = None
     attempts = 0
     stale_attempts = 0
-    previous_artifact_hashes: set[str] = set()
+    seen_artifact_hashes: set[str] = set()
     exit_code = -1
     timed_out = False
 
     def on_line(line: str) -> None:
-        lines.append(line)
-        parser.feed(line, time.monotonic() - started)
+        clipped = lines.append(line)
+        parser.feed(clipped, time.monotonic() - started)
 
     while attempts < MAX_WORKER_ATTEMPTS:
         remaining = deadline - time.monotonic()
-        if remaining < 1.0:
+        # Always allow the first attempt: thread startup can shave off a few
+        # milliseconds and a 1-second target budget is legitimate.
+        if attempts > 0 and remaining < 1.0:
             break
         attempt_spec = replace(
             spec,
             seconds=max(1, int(remaining)),
-            seed=(spec.seed + attempts * 7919) % (2**31 - 1),
+            seed=_derive_seed(spec.seed, attempts * 7919),
         )
+        parser.start_attempt()
         try:
             result = backend.fuzz(attempt_spec, on_line)
-        except Exception as exc:  # noqa: BLE001 - reported per worker
+        except Exception as exc:
+            parser.finish_attempt()
             error = str(exc)
             exit_code = -1
             break
+        parser.finish_attempt()
         attempts += 1
         exit_code = result.exit_code
         timed_out = timed_out or result.timed_out
@@ -175,17 +217,28 @@ def _run_worker(
         new_artifact = False
         artifact_hashes: set[str] = set()
         try:
-            files = sorted(spec.out_dir.iterdir())
+            files = sorted(spec.out_dir.iterdir())[:MAX_OUT_FILES_PER_ATTEMPT]
         except OSError:
             files = []
         for path in files:
-            if not path.is_file():
+            if not path.is_file() or path.is_symlink():
+                continue
+            data: bytes | None = None
+            if is_artifact_name(path.name):
+                try:
+                    if path.stat().st_size <= MAX_ARTIFACT_BYTES:
+                        data = path.read_bytes()
+                except OSError:
+                    data = None
+            if data is None:
+                # Not a libFuzzer artifact (or too large): never report it as
+                # a crash and do not archive potentially huge junk files.
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
                 continue
             hint = kind_hint_from_name(path.name)
-            try:
-                data = path.read_bytes()
-            except OSError:
-                continue
             if hint != "slow":
                 raw_crashes.append(
                     RawCrash(
@@ -210,13 +263,13 @@ def _run_worker(
             break
         if new_artifact:
             # The fuzzer exited because it found a crash; keep going with the
-            # remaining time budget to look for more.  If a restarted worker
-            # keeps re-finding the exact same input, stop wasting containers.
-            if previous_artifact_hashes and artifact_hashes <= previous_artifact_hashes:
+            # remaining time budget to look for more.  Track all hashes seen
+            # so alternating duplicate crashes still stop the loop.
+            if artifact_hashes <= seen_artifact_hashes:
                 stale_attempts += 1
             else:
                 stale_attempts = 0
-            previous_artifact_hashes = artifact_hashes
+            seen_artifact_hashes |= artifact_hashes
             if stale_attempts >= 2:
                 break
             continue
@@ -243,7 +296,7 @@ def _run_worker(
         "attempts": attempts,
         "error": error,
         "artifacts": len(raw_crashes),
-        "lines": lines,
+        "lines": lines.lines,
         **parser.as_dict(duration=duration),
     }
     return payload, raw_crashes
@@ -337,6 +390,8 @@ def run_fuzz(
     raw_crashes: list[RawCrash] = []
     outcome_crashes: list[CrashRecord] = []
     unreproduced: list[dict] = []
+    executor: ThreadPoolExecutor | None = None
+    normalized_base_seed = _normalize_seed(base_seed)
 
     try:
         backend.prepare(log)
@@ -344,7 +399,6 @@ def run_fuzz(
         meta["image"] = backend.image_ref
         write_json(run_dir / "meta.json", meta)
 
-        executor: ThreadPoolExecutor | None = None
         for target in selected:
             log(
                 f"[{target.name}] fuzzing {human_duration(per_target_seconds)} "
@@ -363,7 +417,7 @@ def run_fuzz(
                         target=target,
                         worker_id=worker_id,
                         seconds=per_target_seconds,
-                        seed=(base_seed + worker_id) % (2**31 - 1),
+                        seed=_derive_seed(normalized_base_seed, worker_id),
                         corpus_dir=corpus_dir,
                         out_dir=out_dir,
                         project_dir=workspace.root,
@@ -379,7 +433,16 @@ def run_fuzz(
                 executor.submit(_run_worker, backend, spec, run_dir, deadline)
                 for spec in specs
             ]
-            pairs = [future.result() for future in futures]
+            try:
+                pairs = [future.result() for future in futures]
+            except BaseException:
+                # Ctrl-C (or any failure while waiting): stop the workers so
+                # their blocking waits return, then join the threads before
+                # the outer finally removes the work directory.
+                backend.stop()
+                executor.shutdown(wait=True, cancel_futures=True)
+                executor = None
+                raise
             executor.shutdown(wait=True)
             executor = None
 
@@ -437,6 +500,16 @@ def run_fuzz(
                 f"raw crashes {stats_targets[target.name]['raw_crashes']}"
             )
 
+            failed_workers = [w for w in worker_stats if w.get("error")]
+            if failed_workers and len(failed_workers) == len(worker_stats):
+                # Do not report a completely broken run as successful: raise so
+                # the CLI exits non-zero and CI surfaces the real error. Worker
+                # details stay in stats.json for debugging.
+                raise FuzzkitError(
+                    f"All workers for target {target.name!r} failed: "
+                    f"{failed_workers[0]['error']}"
+                )
+
         if raw_crashes:
             log(f"Triaging {len(raw_crashes)} raw crash artifact(s)...")
         triage = triage_raw_crashes(
@@ -462,11 +535,15 @@ def run_fuzz(
         meta["status"] = "failed"
         meta["error"] = str(exc)
         raise
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         meta["status"] = "failed"
         meta["error"] = f"{type(exc).__name__}: {exc}"
         raise
     finally:
+        if executor is not None:
+            backend.stop()
+            executor.shutdown(wait=True, cancel_futures=True)
+            executor = None
         try:
             backend.close()
         finally:
@@ -546,8 +623,10 @@ def reproduce_crash(
         index.rebuild_from_runs()
     record = index.get(crash_id)
     crash_dir: Path | None = None
+    input_path: Path | None = None
     if record is not None:
         crash_dir = index.crash_dir(crash_id)
+        input_path = index.input_path(crash_id)
     else:
         # search runs directly: index may be stale or missing
         for run_id in reversed(workspace.list_run_ids()):
@@ -562,11 +641,19 @@ def reproduce_crash(
                 except (OSError, ValueError, KeyError, TypeError):
                     record = None
                 break
-    if crash_dir is None or not (crash_dir / "input").is_file():
+        input_candidates = [
+            crash_dir / "input" if crash_dir is not None else None,
+            workspace.crashes_dir / crash_id / "input",
+        ]
+        for input_candidate in input_candidates:
+            if input_candidate is not None and input_candidate.is_file():
+                input_path = input_candidate
+                break
+    if input_path is None or not input_path.is_file():
         raise FuzzkitError(
             f"Unknown crash id {crash_id!r}. Run `fuzzkit run` first or check `.fuzzkit/crashes/index.json`."
         )
-    data = (crash_dir / "input").read_bytes()
+    data = input_path.read_bytes()
 
     current = FuzzkitConfig.load(workspace.config_path)
     config = current
@@ -599,11 +686,13 @@ def reproduce_crash(
         timed_out=result.timed_out,
         project_root=workspace.root,
         timeout_seconds=target.timeout_seconds,
+        confirmed=result.exit_code < 0,
     )
-    reproduced = bool(
-        result.exit_code != 0
-        or result.timed_out
-        or normalized.kind in {"timeout", "oom", "leak"}
+    reproduced = is_reproduced(
+        normalized,
+        output=result.output,
+        exit_code=result.exit_code,
+        timed_out=result.timed_out,
     )
     return ReproOutcome(
         crash_id=crash_id,

@@ -135,3 +135,63 @@ def test_timeline_is_bounded():
     assert len(parser.timeline) <= 3
     assert parser.timeline[-1]["execs"] == 9
     assert parser.max_execs == 9
+
+
+def test_restarted_attempts_accumulate_stats():
+    parser = WorkerLogParser()
+    parser.start_attempt()
+    parser.feed("#5 NEW cov: 2 ft: 2 corp: 1/1b lim: 4096 exec/s: 10 rss: 1Mb", 0.1)
+    parser.feed("stat::number_of_executed_units: 5", 0.2)
+    parser.feed("stat::new_units_added: 2", 0.2)
+    parser.feed("stat::peak_rss_mb: 30", 0.2)
+    parser.feed("stat::average_exec_per_sec: 8", 0.2)
+    assert parser.execs == 5
+    parser.finish_attempt()
+
+    parser.start_attempt()
+    parser.feed("#4 NEW cov: 3 ft: 4 corp: 2/2Kb lim: 4096 exec/s: 12 rss: 2Mb", 1.2)
+    parser.feed("stat::number_of_executed_units: 4", 1.3)
+    parser.feed("stat::new_units_added: 3", 1.3)
+    parser.feed("stat::peak_rss_mb: 50", 1.3)
+    parser.feed("stat::average_exec_per_sec: 9", 1.3)
+    assert parser.execs == 9  # 5 + 4, no double counting while active
+    parser.finish_attempt()
+
+    data = parser.as_dict(duration=1.5)
+    assert data["execs"] == 9
+    assert data["new_units_added"] == 5.0
+    assert data["peak_rss_mb"] == 50.0
+    assert data["exec_per_sec"] == 12
+    assert data["cov"] == 3
+    assert [point["execs"] for point in data["timeline"]] == [5, 9]
+
+
+def test_start_attempt_finishes_previous_attempt_automatically():
+    parser = WorkerLogParser()
+    parser.start_attempt()
+    parser.feed("stat::number_of_executed_units: 6", 0.2)
+    parser.start_attempt()  # previous attempt is closed implicitly
+    parser.feed("stat::number_of_executed_units: 4", 0.4)
+    parser.finish_attempt()
+    assert parser.execs == 10
+
+
+def test_output_buffer_bounds_untrusted_output():
+    from fuzzkit.runner.stream import (
+        MAX_CAPTURED_CHARS,
+        MAX_CAPTURED_LINES,
+        MAX_LOG_LINE_CHARS,
+        OutputBuffer,
+    )
+
+    buf = OutputBuffer()
+    clipped = buf.append("x" * (MAX_LOG_LINE_CHARS + 100))
+    assert len(clipped) < MAX_LOG_LINE_CHARS + 20
+    assert clipped.endswith("...[truncated]")
+
+    small = OutputBuffer()
+    for i in range(MAX_CAPTURED_LINES + 500):
+        small.append(f"line {i}")
+    assert len(small.lines) <= MAX_CAPTURED_LINES + 1
+    assert small.lines[-1] == "...[output truncated]"
+    assert len(small.text()) <= MAX_CAPTURED_CHARS + 100

@@ -2,14 +2,13 @@ import json
 from pathlib import Path
 
 import pytest
+from fakes import FakeBackend, crashing_repro_handler, write_fake_project
 from typer.testing import CliRunner
 
-from fakes import FakeBackend, crashing_repro_handler, write_fake_project
 from fuzzkit import __version__
 from fuzzkit import ci as ci_module
 from fuzzkit.cli import app
 from fuzzkit.config import FuzzkitConfig
-from fuzzkit.paths import Workspace
 from fuzzkit.runner import orchestrator
 from fuzzkit.runner.stream import ExecResult
 
@@ -63,7 +62,7 @@ def _run_with_crash(project: Path, monkeypatch, payload: bytes = b"aaaa\xffbbbb"
         repro_handler=crashing_repro_handler(project),
     )
     result = runner.invoke(app, ["run", "--project", str(project), "--time", "3s", "--workers", "1", "--no-minimize"])
-    assert result.exit_code == 0, result.output
+    assert result.exit_code == 1, result.output
     index = json.loads((project / ".fuzzkit" / "crashes" / "index.json").read_text(encoding="utf-8"))
     crash_id = next(iter(index["crashes"]))
     return backend, crash_id, result
@@ -111,10 +110,16 @@ def test_init_command_on_demo_and_errors(project: Path, tmp_path: Path, monkeypa
     result = runner.invoke(app, ["init", str(demo), "--force", "--no-seeds", "--max-targets", "1"])
     assert result.exit_code == 0, result.output
 
-    # Running from inside the project omits the "cd" hint.
+    # Without a config, init still refuses to clobber existing harnesses
+    # unless --force is passed.
     monkeypatch.chdir(demo)
     (demo / "fuzzkit.yaml").unlink()
     result = runner.invoke(app, ["init"])
+    assert result.exit_code == 2
+    assert "Existing harnesses would be overwritten" in result.output
+
+    # Running from inside the project omits the "cd" hint.
+    result = runner.invoke(app, ["init", "--force"])
     assert result.exit_code == 0, result.output
     assert "cd " not in result.output
 
@@ -135,7 +140,7 @@ def test_init_command_on_demo_and_errors(project: Path, tmp_path: Path, monkeypa
 
 def test_init_command_reports_seeds(project: Path):
     (project / "fuzzkit.yaml").unlink()
-    result = runner.invoke(app, ["init", str(project)])
+    result = runner.invoke(app, ["init", str(project), "--force"])
     assert result.exit_code == 0, result.output
     assert "Selected targets" in result.output
     assert "fuzzkit run" in result.output
@@ -151,6 +156,7 @@ def test_run_command_shows_crash_summary(project: Path, monkeypatch):
     assert "Reproduce a crash with: fuzzkit repro <crash-id>" in result.output
     assert "Artifacts: .fuzzkit/runs/" in result.output
     assert "next: fuzzkit report --run " in result.output
+    assert result.exit_code == 1
 
 
 def test_run_command_without_crashes(project: Path, monkeypatch):
@@ -209,6 +215,51 @@ def test_report_command(project: Path, tmp_path: Path, monkeypatch):
     assert result.exit_code == 0, result.output
     assert (sarif_dir / "report.sarif").is_file()
     assert not (sarif_dir / "report.md").exists()
+
+    prefixed_dir = tmp_path / "prefixed-out"
+    result = runner.invoke(
+        app,
+        [
+            "report",
+            "-p",
+            str(project),
+            "--run",
+            run_id,
+            "--format",
+            "sarif",
+            "--path-prefix",
+            "sub/pkg",
+            "-o",
+            str(prefixed_dir),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    prefixed_sarif = json.loads(
+        (prefixed_dir / "report.sarif").read_text(encoding="utf-8")
+    )
+    prefixed_uri = prefixed_sarif["runs"][0]["results"][0]["locations"][0][
+        "physicalLocation"
+    ]["artifactLocation"]["uri"]
+    assert prefixed_uri == "sub/pkg/src/mylib/codec.py"
+
+    result = runner.invoke(
+        app,
+        [
+            "report",
+            "-p",
+            str(project),
+            "--run",
+            run_id,
+            "--format",
+            "sarif",
+            "--path-prefix",
+            "../escape",
+            "-o",
+            str(tmp_path / "bad-prefix"),
+        ],
+    )
+    assert result.exit_code == 2
+    assert "path-prefix" in result.output
 
     result = runner.invoke(app, ["report", "-p", str(project), "--format", "pdf"])
     assert result.exit_code == 2
@@ -274,7 +325,9 @@ def test_ci_command_pass_fail_and_report(project: Path, monkeypatch):
         return ExecResult(exit_code=77, output="SUMMARY: libFuzzer: fuzz target exited", duration=0.02)
 
     backend.regress_handler = regress
-    result = runner.invoke(app, ["ci", "-p", str(project), "--report"])
+    result = runner.invoke(
+        app, ["ci", "-p", str(project), "--report", "--path-prefix", "sub/pkg"]
+    )
     assert result.exit_code == 1, result.output
     assert "CI failed: regression detected in target(s): decode" in result.output
     assert f"crash-{crash_id}" in result.output
@@ -286,6 +339,10 @@ def test_ci_command_pass_fail_and_report(project: Path, monkeypatch):
     ci_sarif = json.loads((ci_run_dir / "report.sarif").read_text(encoding="utf-8"))
     assert ci_sarif["runs"][0]["properties"]["runId"] == latest
     assert ci_sarif["runs"][0]["results"]
+    ci_uri = ci_sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"][
+        "artifactLocation"
+    ]["uri"]
+    assert ci_uri.startswith("sub/pkg/")
     assert json.loads((ci_run_dir / "meta.json").read_text(encoding="utf-8"))["kind"] == "ci"
 
     # If the crash was marked fixed before, the same failure is a regression.

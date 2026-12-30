@@ -8,10 +8,14 @@ from typing import Callable
 
 from fuzzkit.config import FuzzkitConfig
 from fuzzkit.paths import Workspace
-from fuzzkit.runner.stream import Backend
+from fuzzkit.runner.stream import Backend, ExecResult
 from fuzzkit.triage.dedupe import CrashIndex, CrashRecord, crash_id_for
-from fuzzkit.triage.minimize import DEFAULT_MAX_ATTEMPTS, DEFAULT_MAX_SECONDS, minimize_input
-from fuzzkit.triage.normalize import NormalizedCrash, normalize_output
+from fuzzkit.triage.minimize import (
+    DEFAULT_MAX_ATTEMPTS,
+    DEFAULT_MAX_SECONDS,
+    minimize_input,
+)
+from fuzzkit.triage.normalize import NormalizedCrash, is_reproduced, normalize_output
 from fuzzkit.util import sha256_hex, utcnow, write_json
 
 ARTIFACT_KINDS = {
@@ -30,6 +34,11 @@ def kind_hint_from_name(filename: str) -> str:
     return "crash"
 
 
+def is_artifact_name(filename: str) -> bool:
+    """Whether *filename* is a libFuzzer artifact (and not arbitrary output)."""
+    return filename.startswith(tuple(ARTIFACT_KINDS))
+
+
 @dataclass
 class RawCrash:
     target: str
@@ -43,6 +52,56 @@ class RawCrash:
 class TriageOutcome:
     crashes: list[CrashRecord] = field(default_factory=list)
     unreproduced: list[dict] = field(default_factory=list)
+
+
+@dataclass
+class _CheckedCrash:
+    """Result of one minimization candidate replay."""
+
+    crash: NormalizedCrash
+    result: ExecResult
+
+    @property
+    def signature(self) -> str:
+        return self.crash.signature
+
+
+def _repro_meta(backend: Backend, result: ExecResult) -> dict:
+    return {
+        "backend": backend.name,
+        "image": backend.image_ref,
+        "exit_code": result.exit_code,
+        "timed_out": result.timed_out,
+        "duration_seconds": round(result.duration, 3),
+        "output_tail": "\n".join(result.output.splitlines()[-25:]),
+    }
+
+
+def _apply_repro_details(
+    record: CrashRecord,
+    *,
+    normalized: NormalizedCrash,
+    repro_meta: dict,
+    data: bytes,
+    minimized: bool,
+    attempts: int,
+    original_input_size: int,
+    reproduced_at: str,
+) -> None:
+    """Set all crash/repro fields on *record* from one (final) replay."""
+    record.kind = normalized.kind
+    record.signature = normalized.signature
+    record.exception_type = normalized.exception_type
+    record.message = normalized.message
+    record.summary = normalized.summary
+    record.frames = [f.to_dict() for f in normalized.frames]
+    record.stack = normalized.stack
+    record.input_sha256 = sha256_hex(data)
+    record.input_size = len(data)
+    record.original_input_size = original_input_size
+    record.minimized = minimized
+    record.minimization_attempts = attempts
+    record.repro = {**repro_meta, "reproduced_at": reproduced_at, "minimized": minimized}
 
 
 def reproduce_raw(
@@ -66,22 +125,15 @@ def reproduce_raw(
         timed_out=result.timed_out,
         project_root=workspace.root,
         timeout_seconds=timeout,
+        confirmed=result.exit_code < 0,
     )
-    reproduced = bool(
-        result.exit_code != 0
-        or result.timed_out
-        or normalized.kind in {"timeout", "oom", "leak"}
+    reproduced = is_reproduced(
+        normalized,
+        output=result.output,
+        exit_code=result.exit_code,
+        timed_out=result.timed_out,
     )
-    if kind_hint == "timeout" and normalized.kind != "timeout" and not reproduced:
-        reproduced = False
-    meta = {
-        "backend": backend.name,
-        "image": backend.image_ref,
-        "exit_code": result.exit_code,
-        "timed_out": result.timed_out,
-        "duration_seconds": round(result.duration, 3),
-        "output_tail": "\n".join(result.output.splitlines()[-25:]),
-    }
+    meta = _repro_meta(backend, result)
     return normalized, reproduced, meta
 
 
@@ -142,7 +194,7 @@ def triage_raw_crashes(
                 data=raw.data,
                 kind_hint=raw.kind_hint,
             )
-        except Exception as exc:  # noqa: BLE001 - keep triaging other artifacts
+        except Exception as exc:
             log(f"  ! could not reproduce {label}: {exc}")
             outcome.unreproduced.append(
                 {
@@ -174,10 +226,18 @@ def triage_raw_crashes(
             previous, previous_data = staged[crash_id]
             previous.worker_ids = sorted(set(previous.worker_ids) | set(worker_ids))
             if len(raw.data) < len(previous_data):
-                previous.input_sha256 = sha256_hex(raw.data)
-                previous.input_size = len(raw.data)
-                previous.minimized = False
-                previous.original_input_size = len(raw.data)
+                # Replace every crash/repro field so nothing from the larger
+                # input (message/frames/stack/repro metadata) stays stale.
+                _apply_repro_details(
+                    previous,
+                    normalized=normalized,
+                    repro_meta=repro_meta,
+                    data=raw.data,
+                    minimized=False,
+                    attempts=0,
+                    original_input_size=len(raw.data),
+                    reproduced_at=now,
+                )
                 staged[crash_id] = (previous, raw.data)
             continue
 
@@ -185,42 +245,68 @@ def triage_raw_crashes(
         minimized = False
         attempts = 0
         minimized_meta = repro_meta
-        if (
-            minimize
-            and normalized.kind not in {"timeout", "oom", "leak"}
-            and len(raw.data) > 1
-        ):
-            target = config.get_target(raw.target)
-            harness_path = workspace.resolve(target.harness)
+        try:
+            if (
+                minimize
+                and normalized.kind not in {"timeout", "oom", "leak"}
+                and len(raw.data) > 1
+            ):
+                target = config.get_target(raw.target)
+                harness_path = workspace.resolve(target.harness)
 
-            def _check(candidate: bytes) -> NormalizedCrash | None:
-                res = backend.reproduce(
-                    target, harness_path, candidate, timeout_seconds=target.timeout_seconds
-                )
-                if res.timed_out:
-                    return None
-                norm = normalize_output(
-                    res.output,
+                def _check(
+                    candidate: bytes,
+                    target=target,
+                    harness_path=harness_path,
                     kind_hint=raw.kind_hint,
-                    timed_out=res.timed_out,
-                    project_root=workspace.root,
-                    timeout_seconds=target.timeout_seconds,
-                )
-                if res.exit_code == 0 and norm.kind not in {"timeout", "oom", "leak"}:
-                    return None
-                return norm
+                ) -> _CheckedCrash | None:
+                    res = backend.reproduce(
+                        target,
+                        harness_path,
+                        candidate,
+                        timeout_seconds=target.timeout_seconds,
+                    )
+                    if res.timed_out:
+                        return None
+                    norm = normalize_output(
+                        res.output,
+                        kind_hint=kind_hint,
+                        timed_out=res.timed_out,
+                        project_root=workspace.root,
+                        timeout_seconds=target.timeout_seconds,
+                        confirmed=res.exit_code < 0,
+                    )
+                    if not is_reproduced(
+                        norm,
+                        output=res.output,
+                        exit_code=res.exit_code,
+                        timed_out=res.timed_out,
+                    ):
+                        return None
+                    return _CheckedCrash(crash=norm, result=res)
 
-            result = minimize_input(
-                raw.data,
-                _check,
-                original_signature=normalized.signature,
-                max_attempts=max_attempts,
-                max_seconds=max_seconds,
-            )
-            attempts = result.attempts
-            if result.confirmed and result.minimized:
-                stored_data = result.data
-                minimized = True
+                result = minimize_input(
+                    raw.data,
+                    _check,
+                    original_signature=normalized.signature,
+                    max_attempts=max_attempts,
+                    max_seconds=max_seconds,
+                )
+                attempts = result.attempts
+                if result.confirmed and isinstance(result.final_crash, _CheckedCrash):
+                    # Refresh crash details and repro metadata from the final
+                    # confirming replay of the stored input.
+                    normalized = result.final_crash.crash
+                    minimized_meta = _repro_meta(backend, result.final_crash.result)
+                if result.confirmed and result.minimized:
+                    stored_data = result.data
+                    minimized = True
+        except Exception as exc:
+            log(f"  ! minimization failed for {label}: {exc}")
+            stored_data = raw.data
+            minimized = False
+            attempts = 0
+            minimized_meta = repro_meta
 
         target_cfg = config.get_target(raw.target)
         record = CrashRecord(
@@ -258,9 +344,26 @@ def triage_raw_crashes(
             previous, previous_data = staged[crash_id]
             previous.worker_ids = sorted(set(previous.worker_ids) | set(record.worker_ids))
             if len(stored_data) < len(previous_data):
-                previous.input_sha256 = record.input_sha256
-                previous.input_size = record.input_size
-                previous.minimized = record.minimized
+                for field_name in (
+                    "kind",
+                    "signature",
+                    "exception_type",
+                    "message",
+                    "summary",
+                    "frames",
+                    "stack",
+                    "input_sha256",
+                    "input_size",
+                    "original_input_size",
+                    "minimized",
+                    "minimization_attempts",
+                    "repro",
+                    "backend",
+                    "image",
+                    "entry",
+                    "harness",
+                ):
+                    setattr(previous, field_name, getattr(record, field_name))
                 staged[crash_id] = (previous, stored_data)
             continue
         staged[crash_id] = (record, stored_data)
@@ -273,6 +376,12 @@ def triage_raw_crashes(
         crash_dir = run_dir / f"crash-{crash_id}"
         crash_dir.mkdir(parents=True, exist_ok=True)
         (crash_dir / "input").write_bytes(stored_data)
+        # Canonical copy under .fuzzkit/crashes/<id>/input: this directory is
+        # what the GitHub Action caches, so CI can replay crash inputs even
+        # when .fuzzkit/runs is not restored.
+        canonical_dir = workspace.crashes_dir / crash_id
+        canonical_dir.mkdir(parents=True, exist_ok=True)
+        (canonical_dir / "input").write_bytes(stored_data)
         # Keep the record's own id/paths consistent with the stored input
         stored.input_sha256 = sha256_hex(stored_data)
         stored.input_size = len(stored_data)

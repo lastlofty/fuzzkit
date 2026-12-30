@@ -22,6 +22,10 @@ class _Helpers:
         kind = spec.kind
         if kind == "bytes":
             return f"fdp.ConsumeBytes(fdp.ConsumeIntInRange(0, {INNER_LEAF_BYTES}))"
+        if kind == "bytearray":
+            return f"bytearray(fdp.ConsumeBytes(fdp.ConsumeIntInRange(0, {INNER_LEAF_BYTES})))"
+        if kind == "memoryview":
+            return f"memoryview(fdp.ConsumeBytes(fdp.ConsumeIntInRange(0, {INNER_LEAF_BYTES})))"
         if kind == "str":
             return (
                 f"fdp.ConsumeUnicodeNoSurrogates("
@@ -54,15 +58,17 @@ class _Helpers:
                 f"    ]\n"
             )
             return self._register(name, code)
-        if kind == "set":
+        if kind in {"set", "frozenset"}:
             elem = self.expr(spec.args[0])
-            code = (
-                f"def {name}(fdp):\n"
-                f"    return {{\n"
+            literal = (
+                "{\n"
                 f"        {elem}\n"
                 f"        for _ in range(fdp.ConsumeIntInRange(0, {CONTAINER_ITEMS}))\n"
-                f"    }}\n"
+                "    }"
             )
+            if kind == "frozenset":
+                literal = f"frozenset({literal})"
+            code = f"def {name}(fdp):\n    return {literal}\n"
             return self._register(name, code)
         if kind == "tuple_var":
             elem = self.expr(spec.args[0])
@@ -121,12 +127,21 @@ def generate_harness(candidate: Candidate, *, header_note: str | None = None) ->
         var = f"arg{index}"
         if single and param.type.kind == "bytes":
             expression = "data"
+        elif single and param.type.kind == "bytearray":
+            expression = "bytearray(data)"
+        elif single and param.type.kind == "memoryview":
+            expression = "memoryview(data)"
         elif single and param.type.kind == "str":
             expression = "fdp.ConsumeUnicodeNoSurrogates(fdp.remaining_bytes())"
         else:
             expression = helpers.expr(param.type)
         param_lines.append(f"    {var} = {expression}")
-        call_args.append(f"{param.name}={var}" if param.kind == "kwonly" else var)
+        if param.kind == "posonly":
+            call_args.append(var)
+        elif param.kind == "kwonly" or candidate.needs_keywords:
+            call_args.append(f"{param.name}={var}")
+        else:
+            call_args.append(var)
         args.append(var)
 
     if candidate.mode == "method":

@@ -36,7 +36,7 @@ pytestmark = [
 _THIS_DIR = Path(__file__).resolve().parent
 # Reuse the fixtures/helpers without importing them as pytest plugins.
 sys.path.insert(0, str(_THIS_DIR))
-from conftest import DEMO_DIR  # noqa: E402
+from conftest import DEMO_DIR
 
 RUN_SECONDS = int(os.environ.get("FUZZKIT_TEST_RUN_SECONDS", "20"))
 WORKERS = int(os.environ.get("FUZZKIT_TEST_WORKERS", "2"))
@@ -121,7 +121,7 @@ def fuzzed_demo(tmp_path_factory: pytest.TempPathFactory) -> FuzzedDemo:
         "docker",
         timeout=RUN_SECONDS * 4 + 240,
     )
-    assert run.returncode == 0, _combined(run)
+    assert run.returncode == 1, _combined(run)
     return FuzzedDemo(project=project, init_output=_combined(init), run_output=_combined(run))
 
 

@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from fuzzkit.config import FuzzkitConfig
 from fuzzkit.errors import FuzzkitError
 from fuzzkit.paths import Workspace
 from fuzzkit.triage.dedupe import CrashIndex
@@ -106,13 +105,23 @@ def build_report_context(workspace: Workspace, run_id: str) -> dict:
 
     targets: list[dict] = []
     stats_targets = stats.get("targets") or {}
+    is_ci = meta.get("kind") == "ci"
     for target_meta in meta.get("targets", []):
         name = target_meta.get("name", "")
-        tstats = stats_targets.get(name) or {}
-        workers = tstats.get("workers") or []
-        chart = _downsample(_target_chart_points(tstats)) if workers else []
-        max_cov = tstats.get("max_cov", max((w.get("cov", 0) for w in workers), default=0))
-        max_ft = tstats.get("max_ft", max((w.get("ft", 0) for w in workers), default=0))
+        if is_ci:
+            # CI stats.json entries are CiTargetResult dicts, not fuzz worker
+            # statistics; the CI results table renders from ci_targets.
+            tstats: dict = {}
+            workers: list = []
+            chart: list = []
+            max_cov = 0
+            max_ft = 0
+        else:
+            tstats = stats_targets.get(name) or {}
+            workers = tstats.get("workers") or []
+            chart = _downsample(_target_chart_points(tstats)) if workers else []
+            max_cov = tstats.get("max_cov", max((w.get("cov", 0) for w in workers), default=0))
+            max_ft = tstats.get("max_ft", max((w.get("ft", 0) for w in workers), default=0))
         targets.append(
             {
                 **target_meta,
@@ -140,19 +149,19 @@ def build_report_context(workspace: Workspace, run_id: str) -> dict:
         totals.setdefault("corpus_entries", sum(int(t.get("corpus_entries", 0)) for t in targets))
 
     known_rows = []
-    for crash in all_known:
+    for record in all_known:
         known_rows.append(
             {
-                "id": crash.id,
-                "target": crash.target,
-                "kind": crash.kind,
-                "summary": crash.summary or crash.exception_type,
-                "first_seen": crash.first_seen,
-                "last_seen": crash.last_seen,
-                "status": crash.status,
-                "runs": len(crash.runs),
-                "fixed_at": crash.fixed_at,
-                "regressed_at": crash.regressed_at,
+                "id": record.id,
+                "target": record.target,
+                "kind": record.kind,
+                "summary": record.summary or record.exception_type,
+                "first_seen": record.first_seen,
+                "last_seen": record.last_seen,
+                "status": record.status,
+                "runs": len(record.runs),
+                "fixed_at": record.fixed_at,
+                "regressed_at": record.regressed_at,
             }
         )
 

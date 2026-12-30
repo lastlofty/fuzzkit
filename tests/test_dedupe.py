@@ -186,10 +186,96 @@ def test_rebuild_from_runs(tmp_path: Path):
     assert saved["version"] == 1
 
 
+def test_index_upsert_updates_entry(tmp_path: Path):
+    workspace = Workspace(tmp_path)
+    index = CrashIndex(workspace)
+    index.upsert(make_record(entry="pkg.mod:old"))
+    updated = index.upsert(make_record(entry="pkg.mod:new", run_id="run-2", runs=["run-2"]))
+    assert updated.entry == "pkg.mod:new"
+    assert index.get("aaaa1111").entry == "pkg.mod:new"
+
+
+def test_mark_fixed_only_selected_clears_regressed_at(tmp_path: Path):
+    workspace = Workspace(tmp_path)
+    index = CrashIndex(workspace)
+    index.upsert(make_record(status="open", regressed_at="run-regress"))
+    index.upsert(make_record(crash_id="bbbb2222", target="parse", run_id="run-1"))
+
+    # Only the replayed crash id may be marked fixed; a crash whose input was
+    # missing (not replayed) stays open.
+    fixed = index.mark_fixed("parse", "run-fix", only={"bbbb2222"})
+    assert [c.id for c in fixed] == ["bbbb2222"]
+    assert index.get("aaaa1111").status == "open"
+    assert index.get("aaaa1111").regressed_at == "run-regress"
+
+    fixed_again = index.mark_fixed("parse", "run-fix-2", only={"aaaa1111"})
+    assert [c.id for c in fixed_again] == ["aaaa1111"]
+    assert fixed_again[0].status == "fixed"
+    assert fixed_again[0].fixed_at == "run-fix-2"
+    assert fixed_again[0].regressed_at is None
+
+
+def test_rebuild_applies_ci_fixed_and_regressed_state(tmp_path: Path):
+    workspace = Workspace(tmp_path)
+    r1 = "20260101-000000-aaaa"
+    r2 = "20260102-000000-bbbb"
+    r3 = "20260103-000000-cccc"
+    r4 = "20260104-000000-dddd"
+    for run_id in (r1, r2, r3, r4):
+        run_dir = workspace.run_dir(run_id)
+        run_dir.mkdir(parents=True, exist_ok=True)
+        write_json(run_dir / "meta.json", {"run_id": run_id, "kind": "fuzz"})
+
+    record = make_record(run_id=r1, runs=[r1])
+    crash_dir = workspace.run_dir(r1) / f"crash-{record.id}"
+    crash_dir.mkdir(parents=True)
+    write_json(crash_dir / "meta.json", record.to_dict())
+
+    write_json(workspace.run_dir(r2) / "meta.json", {"kind": "ci", "fixed": [record.id]})
+    write_json(workspace.run_dir(r3) / "meta.json", {"kind": "ci", "regressed": [record.id]})
+    write_json(workspace.run_dir(r4) / "meta.json", {"kind": "ci", "fixed": [record.id]})
+
+    index = CrashIndex(workspace)
+    index.rebuild_from_runs()
+    rebuilt = index.get(record.id)
+    assert rebuilt.status == "fixed"
+    assert rebuilt.fixed_at == r4
+    assert rebuilt.regressed_at is None
+    assert read_json(workspace.index_path)["crashes"][record.id]["status"] == "fixed"
+
+    # Removing the last fixing run leaves it open/regressed.
+    import shutil
+
+    shutil.rmtree(workspace.run_dir(r4))
+    index = CrashIndex(workspace)
+    index.rebuild_from_runs()
+    rebuilt = index.get(record.id)
+    assert rebuilt.status == "open"
+    assert rebuilt.regressed_at == r3
+    assert rebuilt.fixed_at is None
+
+
+def test_input_path_prefers_canonical_cache_then_run_dir(tmp_path: Path):
+    workspace = Workspace(tmp_path)
+    index = CrashIndex(workspace)
+    index.upsert(make_record(run_id="run-2", runs=["run-2"]))
+    assert index.input_path("aaaa1111") is None
+
+    run_input = workspace.run_dir("run-2") / "crash-aaaa1111" / "input"
+    run_input.parent.mkdir(parents=True)
+    run_input.write_bytes(b"legacy")
+    assert index.input_path("aaaa1111") == run_input
+
+    canonical = workspace.crashes_dir / "aaaa1111" / "input"
+    canonical.parent.mkdir(parents=True)
+    canonical.write_bytes(b"canonical")
+    assert index.input_path("aaaa1111") == canonical
+
+
 def test_crash_dir_lookup_prefers_record_run_then_searches(tmp_path: Path):
     workspace = Workspace(tmp_path)
     index = CrashIndex(workspace)
-    record = index.upsert(make_record(run_id="run-2", runs=["run-1", "run-2"]))
+    index.upsert(make_record(run_id="run-2", runs=["run-1", "run-2"]))
     expected = workspace.run_dir("run-2") / "crash-aaaa1111"
     expected.mkdir(parents=True)
     fallback_dir = workspace.run_dir("run-1") / "crash-aaaa1111"

@@ -12,18 +12,53 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _PY_FRAME_RE = re.compile(r'^\s*File "(?P<file>[^"]+)", line (?P<line>\d+),? in (?P<func>.+?)\s*$')
 _PY_FRAME_NO_QUOTE_RE = re.compile(r"^\s*File (?P<file>\S+), line (?P<line>\d+) in (?P<func>.+?)\s*$")
 _EXC_LINE_RE = re.compile(r"^(?P<type>[A-Za-z_][\w.]*)(?::\s?(?P<msg>.*))?$")
+_GROUP_HEADER_RE = re.compile(
+    r"^\s*\+\s+Exception Group Traceback \(most recent call last\):\s*$"
+)
+_TREE_MARKER_RE = re.compile(r"^\s*[|+]\s?")
 _SAN_FRAME_RE = re.compile(
     r"^\s*#\d+\s+0x[0-9a-fA-F]+\s+(?:in\s+)?(?P<rest>.+?)\s*$"
 )
 _SAN_LOC_RE = re.compile(r"^(?P<file>.+?):(?P<line>\d+)(?::\d+)?$")
-_SUMMARY_SIGNAL_RE = re.compile(r"SUMMARY: libFuzzer: (?P<what>[\w -]+)")
-_SUMMARY_SAN_RE = re.compile(r"SUMMARY: (?P<san>\w*Sanitizer): (?P<what>[\w-]+)")
-_ERROR_SAN_RE = re.compile(r"ERROR: (?P<san>\w*Sanitizer): (?P<what>[\w-]+)")
-_LIBFUZZER_ERROR_RE = re.compile(r"ERROR: libFuzzer: (?P<what>[\w -]+)")
-_UBSAN_RE = re.compile(r"runtime error: (?P<what>.+)$")
+_TIMEOUT_RE = re.compile(
+    r"^(?:==\d+==\s*)?(?:ERROR|SUMMARY): libFuzzer: timeout\b", re.MULTILINE
+)
+_OOM_RE = re.compile(
+    r"^(?:==\d+==\s*)?(?:ERROR|SUMMARY): libFuzzer: out-of-memory\b", re.MULTILINE
+)
+_LEAK_RE = re.compile(
+    r"^(?:==\d+==\s*)?(?:ERROR|SUMMARY): libFuzzer: leak\b", re.MULTILINE
+)
+_LSAN_RE = re.compile(
+    r"^(?:==\d+==\s*)?ERROR: LeakSanitizer: detected memory leaks?\b", re.MULTILINE
+)
+_LSAN_SUMMARY_RE = re.compile(
+    r"^SUMMARY: (?:AddressSanitizer|LeakSanitizer): \d+ byte\(s\) leaked\b",
+    re.MULTILINE,
+)
+_SUMMARY_SIGNAL_RE = re.compile(
+    r"^(?:==\d+==\s*)?SUMMARY: libFuzzer: (?P<what>[\w -]+?)\s*$", re.MULTILINE
+)
+_SUMMARY_SAN_RE = re.compile(
+    r"^(?:==\d+==\s*)?SUMMARY: (?P<san>\w*Sanitizer): (?P<what>[\w-]+)", re.MULTILINE
+)
+_ERROR_SAN_RE = re.compile(
+    r"^(?:==\d+==\s*)?ERROR: (?P<san>\w*Sanitizer): (?P<what>[\w-]+)", re.MULTILINE
+)
+_UBSAN_RE = re.compile(r"runtime error: (?P<what>.+)$", re.MULTILINE)
+_FUZZ_EXITED_RE = re.compile(
+    r"^(?:==\d+==\s*)?(?:ERROR|SUMMARY): libFuzzer: fuzz target exited\b", re.MULTILINE
+)
+_INFRA_FAILURE_RE = re.compile(
+    r"^\s*fatal: could not import target module\b", re.MULTILINE | re.IGNORECASE
+)
 _ASAN_ADDR_RE = re.compile(r"\b0x[0-9a-fA-F]+\b")
 _HEX_RE = re.compile(r"\b[0-9a-fA-F]{8,}\b")
 _NUM_RE = re.compile(r"\b\d+\b")
+_TEMP_PATH_RE = re.compile(
+    r"(?:/private)?/(?:var/folders|var/tmp|tmp)(?:/[^\s'\"<>()\[\]]*)?(?=$|[\s'\"<>()\[\],:;])"
+)
+_WHITESPACE_RE = re.compile(r"\s+")
 
 _SAN_CATEGORIES = {
     "AddressSanitizer": "sanitizer",
@@ -47,7 +82,25 @@ _SIGNALS = {
     "SIGFPE": "SIGFPE",
 }
 
+_SIGNAL_SUMMARY_WORDS = {
+    "deadly signal",
+    "signal",
+    "segv",
+    "segmentation fault",
+    "bus error",
+    "abort",
+    "aborted",
+    "ill",
+    "illegal instruction",
+    "fpe",
+    "floating point exception",
+}
+
 _KNOWN_PROJECT_PREFIXES = ("/src/project/", "/opt/project/")
+
+# Kinds that are only produced from actual crash evidence in the output (or
+# from an actual timeout / kill), never from an artifact filename hint alone.
+_CRASH_KINDS = frozenset({"exception", "sanitizer", "signal", "timeout", "oom", "leak"})
 
 
 @dataclass
@@ -100,10 +153,59 @@ def strip_ansi(text: str) -> str:
 
 
 def sanitize_message(message: str) -> str:
-    """Hide addresses/numbers that vary between runs of the same bug."""
+    """Hide addresses that vary between runs of the same bug."""
     text = message.strip()
     text = _ASAN_ADDR_RE.sub("0xADDR", text)
     return text[:500]
+
+
+def signature_message(message: str) -> str:
+    """Normalize volatile parts of a message for fallback signature hashing."""
+    text = message.strip()
+    text = _ASAN_ADDR_RE.sub("0xADDR", text)
+    text = _TEMP_PATH_RE.sub("<TMP>", text)
+    text = _HEX_RE.sub("0xHEX", text)
+    text = _NUM_RE.sub("N", text)
+    text = _WHITESPACE_RE.sub(" ", text)
+    return text[:500]
+
+
+def is_infra_failure(output: str) -> bool:
+    """Whether *output* is a harness/infrastructure failure, not a target crash."""
+    return bool(_INFRA_FAILURE_RE.search(strip_ansi(output or "")))
+
+
+def is_reproduced(
+    normalized: NormalizedCrash,
+    *,
+    output: str = "",
+    exit_code: int | None = None,
+    timed_out: bool = False,
+) -> bool:
+    """Decide whether a replay of one input counts as a reproduced crash.
+
+    Evidence policy:
+
+    * an actual timeout;
+    * explicit crash output (exception / sanitizer / signal / timeout / OOM /
+      leak markers);
+    * a negative exit code (the process was killed by a signal);
+    * nonzero exit with the recognized libFuzzer ``fuzz target exited`` crash.
+
+    Bare nonzero exits without crash output (for example ``fatal: could not
+    import target module``) are infrastructure failures, not reproductions.
+    """
+    if timed_out:
+        return True
+    if is_infra_failure(output):
+        return False
+    if normalized.kind in _CRASH_KINDS:
+        return True
+    if normalized.exception_type == "FuzzTargetExited":
+        return exit_code not in (None, 0)
+    if exit_code is not None and exit_code < 0:
+        return True
+    return False
 
 
 def _normalize_path(
@@ -143,17 +245,76 @@ def _frame_from_python(
     return StackFrame(display, line, function, raw=raw, is_user=is_user, is_harness=is_harness)
 
 
+def _parse_group_traceback(
+    lines: list[str], start: int, project_root: Path | None
+) -> tuple[list[StackFrame], str, str, str] | None:
+    """Parse an ``Exception Group Traceback`` block starting at *start*."""
+    frames: list[StackFrame] = []
+    exc_type = ""
+    exc_msg = ""
+    for i in range(start + 1, len(lines)):
+        line = lines[i]
+        # Strip the tree drawing prefix (``  |   `` / ``  + ``) while keeping
+        # the inner indentation so frame/source lines keep their shape.
+        cleaned = _TREE_MARKER_RE.sub("", line)
+        m = _PY_FRAME_RE.match(cleaned) or _PY_FRAME_NO_QUOTE_RE.match(cleaned)
+        if m:
+            frames.append(
+                _frame_from_python(
+                    m.group("file"),
+                    int(m.group("line")),
+                    m.group("func").strip(),
+                    line.strip(),
+                    project_root,
+                )
+            )
+            continue
+        if not cleaned.strip():
+            continue
+        if cleaned[0] in " \t":
+            # Source snippet / caret line or a separator such as
+            # ``+-+---------------- 1 ----------------``.
+            continue
+        em = _EXC_LINE_RE.match(cleaned.strip())
+        if em:
+            exc_type = em.group("type")
+            exc_msg = em.group("msg") or ""
+            break
+        break
+    if not exc_type:
+        return None
+    end = start
+    for i in range(start + 1, len(lines)):
+        line = lines[i]
+        if not line.strip():
+            # Blank lines belong to the block only when the next non-blank
+            # line is still part of the tree drawing.
+            continue
+        if _TREE_MARKER_RE.match(line) or line[0] in " \t":
+            end = i
+            continue
+        break
+    stack = "\n".join(lines[start : end + 1]).rstrip()
+    return frames, exc_type, exc_msg, stack
+
+
 def _parse_python_traceback(
     lines: list[str], project_root: Path | None
 ) -> tuple[list[StackFrame], str, str, str] | None:
     """Return ``(frames, exception_type, message, stack_text)`` of the final traceback."""
-    starts = [
-        i
-        for i, line in enumerate(lines)
-        if line.strip() == "Traceback (most recent call last):"
-    ]
+    starts: list[tuple[int, bool]] = []
+    for i, line in enumerate(lines):
+        if line.strip() == "Traceback (most recent call last):":
+            starts.append((i, False))
+        elif _GROUP_HEADER_RE.match(line):
+            starts.append((i, True))
     best: tuple[list[StackFrame], str, str, str] | None = None
-    for start in starts:
+    for start, is_group in starts:
+        if is_group:
+            parsed = _parse_group_traceback(lines, start, project_root)
+            if parsed is not None:
+                best = parsed
+            continue
         frames: list[StackFrame] = []
         exc_type = ""
         exc_msg = ""
@@ -277,7 +438,7 @@ def _make_signature(
     message: str,
     frames: list[StackFrame],
 ) -> str:
-    if kind in {"timeout", "oom"} or (kind == "leak" and not frames):
+    if kind in {"timeout", "oom", "leak"}:
         return kind
     user = [f for f in frames if f.is_user and not f.is_harness]
     chosen = user if user else [f for f in frames if not f.is_harness][:2]
@@ -291,8 +452,55 @@ def _make_signature(
                 loc += f":{f.line}"
             parts.append(loc)
         return f"{kind}:{exception_type} @ " + " | ".join(parts)
-    digest = sha256_hex(sanitize_message(f"{exception_type}:{message}"))[:8]
+    digest = sha256_hex(signature_message(f"{exception_type}:{message}"))[:8]
     return f"{kind}:{exception_type}:{digest}"
+
+
+def _timeout_crash(
+    lines: list[str], timeout_seconds: int | None, project_root: Path | None
+) -> NormalizedCrash:
+    message = "Execution timed out"
+    if timeout_seconds:
+        message = f"Execution timed out after {timeout_seconds}s"
+    frames: list[StackFrame] = []
+    tb = _parse_python_traceback(lines, project_root)
+    if tb:
+        frames = tb[0]
+    crash = NormalizedCrash(
+        kind="timeout",
+        exception_type="Timeout",
+        message=message,
+        frames=frames,
+        stack="\n".join(line for line in lines[-10:] if line.strip()),
+        summary=f"Timeout: {message}",
+    )
+    crash.signature = _make_signature(crash.kind, crash.exception_type, message, frames)
+    return crash
+
+
+def _oom_crash(lines: list[str]) -> NormalizedCrash:
+    crash = NormalizedCrash(
+        kind="oom",
+        exception_type="OutOfMemory",
+        message="Allocation limit exceeded",
+        stack="\n".join(line for line in lines[-5:] if line.strip()),
+        summary="OutOfMemory: allocation limit exceeded",
+    )
+    crash.signature = _make_signature(crash.kind, crash.exception_type, crash.message, [])
+    return crash
+
+
+def _leak_crash(lines: list[str], frames: list[StackFrame] | None = None) -> NormalizedCrash:
+    crash = NormalizedCrash(
+        kind="leak",
+        exception_type="LeakSanitizer: memory leak",
+        message="memory leak",
+        frames=frames or [],
+        stack="\n".join(line for line in lines[-20:] if line.strip()),
+        summary="LeakSanitizer: memory leak",
+    )
+    crash.signature = _make_signature(crash.kind, crash.exception_type, crash.message, crash.frames)
+    return crash
 
 
 def normalize_output(
@@ -302,58 +510,84 @@ def normalize_output(
     timed_out: bool = False,
     project_root: Path | None = None,
     timeout_seconds: int | None = None,
+    confirmed: bool = False,
 ) -> NormalizedCrash:
-    """Extract a stable crash signature from raw process output."""
+    """Extract a stable crash signature from raw process output.
+
+    ``kind_hint`` (derived from a libFuzzer artifact filename) is only used as
+    a fallback for an otherwise-unrecognized crash when ``confirmed`` says the
+    replay actually failed (e.g. the process was killed by a signal).  It never
+    overrides evidence in the output and never turns an exit-0 replay into a
+    crash on its own.
+    """
     text = strip_ansi(output or "")
     lines = text.splitlines()
 
-    if timed_out or kind_hint == "timeout" or "SUMMARY: libFuzzer: timeout" in text or "ERROR: libFuzzer: timeout" in text:
-        message = "Execution timed out"
-        if timeout_seconds:
-            message = f"Execution timed out after {timeout_seconds}s"
-        frames: list[StackFrame] = []
-        tb = _parse_python_traceback(lines, project_root)
-        if tb:
-            frames = tb[0]
-        crash = NormalizedCrash(
-            kind="timeout",
-            exception_type="Timeout",
-            message=message,
-            frames=frames,
-            stack="\n".join(line for line in lines[-10:] if line.strip()),
-            summary=f"Timeout: {message}",
-        )
-        crash.signature = _make_signature(crash.kind, crash.exception_type, message, frames)
-        return crash
+    if timed_out or _TIMEOUT_RE.search(text):
+        return _timeout_crash(lines, timeout_seconds, project_root)
 
-    if kind_hint == "oom" or "libFuzzer: out-of-memory" in text:
+    if _OOM_RE.search(text):
+        return _oom_crash(lines)
+
+    # ---- Python exceptions (incl. ExceptionGroup tracebacks) ----
+    # Parsed before sanitizer markers so exception messages that merely
+    # mention "runtime error:" or "ERROR: AddressSanitizer:" stay exceptions.
+    tb = _parse_python_traceback(lines, project_root)
+    if tb is not None:
+        frames, exc_type, exc_msg, stack = tb
+        msg = sanitize_message(exc_msg)
         crash = NormalizedCrash(
-            kind="oom",
-            exception_type="OutOfMemory",
-            message="Allocation limit exceeded",
-            stack="\n".join(line for line in lines[-5:] if line.strip()),
-            summary="OutOfMemory: allocation limit exceeded",
+            kind="exception",
+            exception_type=exc_type,
+            message=msg,
+            frames=frames,
+            stack=stack,
+            summary=f"{exc_type}: {msg}" if msg else exc_type,
         )
-        crash.signature = _make_signature(crash.kind, crash.exception_type, crash.message, [])
+        crash.signature = _make_signature(crash.kind, exc_type, msg, frames)
         return crash
 
     # ---- Sanitizers (ASan / UBSan / LSan / TSan / MSan) ----
-    san_match = _ERROR_SAN_RE.search(text) or _SUMMARY_SAN_RE.search(text)
+    lsan_match = (
+        _LSAN_RE.search(text)
+        or _LSAN_SUMMARY_RE.search(text)
+        or _LEAK_RE.search(text)
+    )
+    error_san_match = _ERROR_SAN_RE.search(text)
+    summary_san_match = _SUMMARY_SAN_RE.search(text)
+    san_match = error_san_match or summary_san_match
     ubsan_match = _UBSAN_RE.search(text)
-    if san_match or ubsan_match:
-        if san_match:
+    if lsan_match or san_match or ubsan_match:
+        if lsan_match:
+            san_name = "LeakSanitizer"
+            what = "memory leak"
+        elif ubsan_match and (
+            error_san_match is None
+            or error_san_match.group("san") == "UndefinedBehaviorSanitizer"
+        ):
+            # The "runtime error: <detail>" line is more specific than a
+            # generic "UndefinedBehaviorSanitizer: undefined-behavior" summary.
+            san_name = "UndefinedBehaviorSanitizer"
+            what = ubsan_match.group("what").strip()
+        elif san_match:
             san_name = san_match.group("san")
             what = san_match.group("what")
         else:
+            assert ubsan_match is not None
             san_name = "UndefinedBehaviorSanitizer"
-            what = ubsan_match.group("what").strip()  # type: ignore[union-attr]
-        what = sanitize_message(what)
+            what = ubsan_match.group("what").strip()
         kind = _SAN_CATEGORIES.get(san_name, "sanitizer")
         frames = _parse_sanitizer_frames(lines, project_root)
-        # Prefer an explicit SUMMARY line for the error category if available
+        if kind == "leak":
+            return _leak_crash(lines, frames)
+        # Prefer an explicit SUMMARY line for the error category if available.
+        # UBSan summaries only say "undefined-behavior"; keep the specific
+        # "runtime error: <detail>" text instead.
         summ = _SUMMARY_SAN_RE.search(text)
-        if summ and summ.group("san") == san_name:
+        if not ubsan_match and summ and summ.group("san") == san_name:
             what = sanitize_message(summ.group("what"))
+        else:
+            what = sanitize_message(what)
         stack = _clean_sanitizer_report(lines)
         exc_type = f"{san_name}: {what}" if what else san_name
         crash = NormalizedCrash(
@@ -365,25 +599,6 @@ def normalize_output(
             summary=exc_type,
         )
         crash.signature = _make_signature(kind, exc_type, what, frames)
-        return crash
-
-    # ---- Python exceptions ----
-    tb = _parse_python_traceback(lines, project_root)
-    if tb is not None:
-        frames, exc_type, exc_msg, stack = tb
-        msg = sanitize_message(exc_msg)
-        short_type = exc_type.rsplit(".", 1)[-1]
-        crash = NormalizedCrash(
-            kind="exception",
-            exception_type=exc_type,
-            message=msg,
-            frames=frames,
-            stack=stack,
-            summary=f"{exc_type}: {msg}" if msg else exc_type,
-        )
-        crash.signature = _make_signature(crash.kind, exc_type, msg, frames)
-        # Keep the unqualified type in dedupe-relevant part too (module path may move)
-        _ = short_type
         return crash
 
     # ---- Fatal Python errors / signals ----
@@ -400,9 +615,14 @@ def normalize_output(
                     fatal_sig = sig
                     break
     summary_signal = _SUMMARY_SIGNAL_RE.search(text)
+    summary_what = summary_signal.group("what").strip() if summary_signal else ""
+    summary_is_signal = bool(summary_what) and (
+        "signal" in summary_what.lower()
+        or summary_what.lower() in _SIGNAL_SUMMARY_WORDS
+    )
     deadly = "deadly signal" in text or "Segmentation fault" in text or "SIGSEGV" in text
-    if fatal_sig or deadly or summary_signal:
-        what = summary_signal.group("what").strip() if summary_signal else "deadly signal"
+    if fatal_sig or summary_is_signal or (not summary_what and deadly):
+        what = summary_what if summary_is_signal else "deadly signal"
         exc_type = fatal_sig or ("DeadlySignal" if "deadly" in what else what)
         frames = _parse_sanitizer_frames(lines, project_root)
         if not frames:
@@ -438,17 +658,34 @@ def normalize_output(
         crash.signature = _make_signature(crash.kind, exc_type, what, frames)
         return crash
 
-    # ---- Leak artifact without sanitizer report ----
-    if kind_hint == "leak":
+    # ---- libFuzzer reports a non-signal crash exit (e.g. Python exception
+    # whose traceback was not captured).  Kept as an explicit unknown kind so
+    # it is not confused with a signal, but a nonzero exit confirms it. ----
+    if _FUZZ_EXITED_RE.search(text):
         crash = NormalizedCrash(
-            kind="leak",
-            exception_type="Leak",
-            message="Memory leak reported by libFuzzer",
-            stack="\n".join(line for line in lines[-5:] if line.strip()),
-            summary="Leak: memory leak reported by libFuzzer",
+            kind="unknown",
+            exception_type="FuzzTargetExited",
+            message="fuzz target exited",
+            frames=_parse_sanitizer_frames(lines, project_root),
+            stack="\n".join(line for line in lines[-20:] if line.strip()),
+            summary="FuzzTargetExited: fuzz target exited",
         )
-        crash.signature = _make_signature(crash.kind, crash.exception_type, crash.message, [])
+        crash.signature = _make_signature(
+            crash.kind, crash.exception_type, crash.message, crash.frames
+        )
         return crash
+
+    # ---- Artifact kind hint for an otherwise-unrecognized confirmed crash ----
+    if (
+        confirmed
+        and kind_hint in {"timeout", "oom", "leak"}
+        and not is_infra_failure(text)
+    ):
+        if kind_hint == "timeout":
+            return _timeout_crash(lines, timeout_seconds, project_root)
+        if kind_hint == "oom":
+            return _oom_crash(lines)
+        return _leak_crash(lines)
 
     # ---- Unknown ----
     meaningful = [

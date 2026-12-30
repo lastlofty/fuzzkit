@@ -1,6 +1,5 @@
 """Fuzzkit command line interface (Typer + Rich)."""
 
-import sys
 from pathlib import Path
 from typing import List, Optional
 
@@ -105,7 +104,6 @@ def init(
     except KeyboardInterrupt:
         raise typer.Exit(code=130)
 
-    workspace = Workspace(root)
     console.print(
         Panel.fit(
             Text.from_markup(
@@ -277,6 +275,8 @@ def run(
             style="dim",
         )
     )
+    if outcome.crashes:
+        raise typer.Exit(code=1)
 
 
 # ---------------------------------------------------------------------------
@@ -290,6 +290,12 @@ def report(
     fmt: str = typer.Option("all", "--format", "-f", help="Report format: md, html, sarif or all."),
     output: Optional[Path] = typer.Option(
         None, "--output", "-o", help="Directory to write reports into (default: run directory)."
+    ),
+    path_prefix: Optional[str] = typer.Option(
+        None,
+        "--path-prefix",
+        help="Prefix SARIF artifact URIs with this repository-relative directory when the project lives in a subdirectory.",
+        show_default=False,
     ),
     project: Optional[Path] = _project_option(),
 ):
@@ -312,7 +318,13 @@ def report(
         root = _project_dir(project)
         workspace = Workspace(root)
         selected_run = run_id or workspace.default_run_id()
-        written = write_reports(workspace, selected_run, formats=formats, output_dir=output)
+        written = write_reports(
+            workspace,
+            selected_run,
+            formats=formats,
+            output_dir=output,
+            path_prefix=path_prefix,
+        )
     except FuzzkitError as exc:
         _fail(exc)
         return
@@ -410,6 +422,12 @@ def ci(
     report: bool = typer.Option(
         False, "--report", help="Also write Markdown/HTML/SARIF reports for the CI run."
     ),
+    path_prefix: Optional[str] = typer.Option(
+        None,
+        "--path-prefix",
+        help="Prefix SARIF artifact URIs with this repository-relative directory when the project lives in a subdirectory.",
+        show_default=False,
+    ),
     project: Optional[Path] = _project_option(),
 ):
     """Replay the saved corpus and known crash inputs; fail on any regression."""
@@ -465,7 +483,9 @@ def ci(
 
     if report:
         try:
-            written = write_reports(Workspace(root), outcome.run_id)
+            written = write_reports(
+                Workspace(root), outcome.run_id, path_prefix=path_prefix
+            )
             for kind, path in written.items():
                 console.print(Text(f"Report ({kind}): {path}", style="dim"), soft_wrap=True)
         except FuzzkitError as exc:

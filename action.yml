@@ -55,8 +55,8 @@ runs:
       shell: bash
       run: python -m pip install --upgrade pip && python -m pip install "${{ github.action_path }}"
 
-    - name: Install atheris (local backend)
-      if: inputs.backend == 'local'
+    - name: Install atheris (local/auto backend)
+      if: inputs.backend == 'local' || inputs.backend == 'auto'
       shell: bash
       run: python -m pip install "atheris==3.0.0"
 
@@ -67,7 +67,7 @@ runs:
         path: |
           ${{ inputs.working-directory }}/.fuzzkit/corpus
           ${{ inputs.working-directory }}/.fuzzkit/crashes
-        key: fuzzkit-${{ runner.os }}-${{ inputs.cache-key }}-${{ hashFiles(format('{0}/fuzzkit.yaml', inputs.working-directory), format('{0}/pyproject.toml', inputs.working-directory), format('{0}/.fuzzkit/targets/*.py', inputs.working-directory)) }}
+        key: fuzzkit-${{ runner.os }}-${{ inputs.cache-key }}-${{ hashFiles(format('{0}/fuzzkit.yaml', inputs.working-directory), format('{0}/pyproject.toml', inputs.working-directory), format('{0}/.fuzzkit/targets/*.py', inputs.working-directory)) }}-${{ github.run_id }}-${{ github.run_attempt }}
         restore-keys: |
           fuzzkit-${{ runner.os }}-${{ inputs.cache-key }}-
           fuzzkit-${{ runner.os }}-
@@ -79,9 +79,13 @@ runs:
         FUZZKIT_BACKEND: ${{ inputs.backend }}
         FUZZKIT_TARGETS: ${{ inputs.target }}
         FUZZKIT_REPORT: ${{ inputs.report }}
+        FUZZKIT_PATH_PREFIX: ${{ inputs.working-directory }}
       run: |
         set -euo pipefail
         args=(ci --backend "$FUZZKIT_BACKEND")
+        if [ -n "${FUZZKIT_PATH_PREFIX:-}" ] && [ "$FUZZKIT_PATH_PREFIX" != "." ]; then
+          args+=(--path-prefix "$FUZZKIT_PATH_PREFIX")
+        fi
         if [ -n "$FUZZKIT_TARGETS" ]; then
           IFS=',' read -ra targets <<< "$FUZZKIT_TARGETS"
           for raw in "${targets[@]}"; do

@@ -186,3 +186,71 @@ def test_yaml_snapshot_lists_documented_fields():
     assert list(data) == ["version", "python", "targets", "limits", "sanitizers"]
     assert data["targets"][0]["entry"] == "mylib.parser:parse_message"
     assert data["sanitizers"] == {"asan": False, "ubsan": True}
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["../outside.py", "/abs/h.py", "C:\\h.py", "a\\..\\h.py", "a/../../h.py"],
+)
+def test_harness_must_be_relative_and_contained(path: str):
+    data = {**VALID["targets"][0], "harness": path}
+    with pytest.raises(FuzzkitError, match="relative path inside the project"):
+        TargetConfig.from_dict(data)
+
+
+@pytest.mark.parametrize(
+    "seeds",
+    [["../s"], ["/abs/s"], ["C:\\s"], ["a\\..\\s"], [1], {"a": 1}, "a,b"],
+)
+def test_seeds_must_be_relative_paths(seeds):
+    data = {**VALID["targets"][0], "seeds": seeds}
+    with pytest.raises(FuzzkitError, match=r"seeds? must be"):
+        TargetConfig.from_dict(data)
+
+
+@pytest.mark.parametrize(
+    ("override", "message"),
+    [
+        ({"timeout_seconds": "15"}, "timeout_seconds"),
+        ({"timeout_seconds": True}, "timeout_seconds"),
+        ({"input": 1}, "input must be a string"),
+        ({"name": 1}, "name.*must be a string|missing required"),
+    ],
+)
+def test_target_field_types(override: dict, message: str):
+    data = {**VALID["targets"][0], **override}
+    with pytest.raises(FuzzkitError, match=message):
+        TargetConfig.from_dict(data)
+
+
+@pytest.mark.parametrize("value", ["false", "true", 0, 1, None])
+def test_sanitizers_require_real_booleans(value):
+    with pytest.raises(FuzzkitError, match="booleans"):
+        SanitizersConfig.from_dict({"asan": value})
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [
+        {"cpus": float("nan")},
+        {"cpus": float("inf")},
+        {"memory": 512},
+        {"time": 10},
+        {"workers": 1.5},
+    ],
+)
+def test_invalid_limits_types(limits: dict):
+    with pytest.raises(FuzzkitError):
+        LimitsConfig.from_dict(limits)
+
+
+def test_load_unreadable_files(tmp_path: Path):
+    bad_bytes = tmp_path / "bad-encoding.yaml"
+    bad_bytes.write_bytes(b"\xff\xfe\x00\x00")
+    with pytest.raises(FuzzkitError, match="Could not read"):
+        FuzzkitConfig.load(bad_bytes)
+
+    as_dir = tmp_path / "dir.yaml"
+    as_dir.mkdir()
+    with pytest.raises(FuzzkitError, match="Could not read"):
+        FuzzkitConfig.load(as_dir)

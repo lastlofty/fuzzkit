@@ -14,17 +14,40 @@ from fuzzkit.errors import FuzzkitError
 from fuzzkit.paths import Workspace
 from fuzzkit.runner.factory import create_backend
 from fuzzkit.runner.orchestrator import (
+    MAX_ARTIFACT_BYTES,
+    MAX_CORPUS_FILE_BYTES,
+    MAX_OUT_FILES_PER_ATTEMPT,
     _content_name,
     _copy_corpus,
     _iter_corpus_files,
     new_run_id,
 )
-from fuzzkit.runner.stream import Backend
-from fuzzkit.triage.dedupe import CrashIndex, CrashRecord
-from fuzzkit.triage.triage import RawCrash, kind_hint_from_name, triage_raw_crashes
+from fuzzkit.triage.dedupe import CrashIndex
+from fuzzkit.triage.normalize import is_reproduced, normalize_output
+from fuzzkit.triage.triage import (
+    RawCrash,
+    is_artifact_name,
+    kind_hint_from_name,
+    triage_raw_crashes,
+)
 from fuzzkit.util import human_duration, prepare_writable_dir, utcnow, write_json
 
 Log = Callable[[str], None]
+
+
+def _read_limited(path: Path | None, max_bytes: int) -> bytes | None:
+    """Read a regular, non-symlink file up to *max_bytes*; otherwise ``None``."""
+    if path is None or path.is_symlink() or not path.is_file():
+        return None
+    try:
+        if path.stat().st_size > max_bytes:
+            return None
+        data = path.read_bytes()
+    except OSError:
+        return None
+    if len(data) > max_bytes:
+        return None
+    return data
 
 
 @dataclass
@@ -86,26 +109,29 @@ def _build_regression_corpus(
     for crash in index.for_target(target_name):
         if not crash.has_artifact:
             continue
-        crash_dir = index.crash_dir(crash.id)
-        if crash_dir is None or not (crash_dir / "input").is_file():
-            continue
-        try:
-            data = (crash_dir / "input").read_bytes()
-        except OSError:
+        input_path = index.input_path(crash.id)
+        data = _read_limited(input_path, MAX_ARTIFACT_BYTES)
+        if data is None:
+            if crash.status == "open":
+                log(
+                    f"  ! crash {crash.id} input is missing or too large; "
+                    "it cannot be replayed"
+                )
             continue
         path = destination / _content_name(data)
         if not path.exists():
             path.write_bytes(data)
         known_ids.append(crash.id)
     for seed in seed_paths:
-        if seed.is_file():
-            try:
-                data = seed.read_bytes()
-            except OSError:
-                continue
-            path = destination / _content_name(data)
-            if not path.exists():
-                path.write_bytes(data)
+        if seed.is_symlink() or not seed.is_file():
+            continue
+        data = _read_limited(seed, MAX_CORPUS_FILE_BYTES)
+        if data is None:
+            log(f"  ! seed file is too large or unreadable (skipped): {seed}")
+            continue
+        path = destination / _content_name(data)
+        if not path.exists():
+            path.write_bytes(data)
     inputs = len(_iter_corpus_files(destination))
     return inputs, sorted(set(known_ids))
 
@@ -191,7 +217,7 @@ def run_ci(
 
             log(f"[{target.name}] replaying {inputs} input(s) from the saved corpus...")
             pre_status = {c.id: c.status for c in index.all()}
-            max_seconds = max(60, min(900, 30 + inputs * 0.2 + target.timeout_seconds))
+            max_seconds = int(max(60, min(900, 30 + inputs * 0.2 + target.timeout_seconds)))
             exec_result = backend.regress(
                 target,
                 harness_path,
@@ -206,7 +232,20 @@ def run_ci(
 
             if exec_result.exit_code == 0 and not exec_result.timed_out:
                 result.status = "passed"
-                fixed = index.mark_fixed(target.name, run_id)
+                replayed = set(result.known_crash_ids)
+                unreplayed = [
+                    c.id
+                    for c in index.for_target(target.name)
+                    if c.status == "open" and c.id not in replayed
+                ]
+                if unreplayed:
+                    log(
+                        f"[{target.name}] warning: {len(unreplayed)} open crash(es) "
+                        f"were not replayed (missing input): {', '.join(unreplayed)}"
+                    )
+                # Only crashes whose input was actually replayed may be marked
+                # fixed; crashes with a missing artifact stay open.
+                fixed = index.mark_fixed(target.name, run_id, only=replayed)
                 result.fixed_ids = [c.id for c in fixed]
                 all_fixed_ids.extend(result.fixed_ids)
                 results.append(result)
@@ -218,13 +257,18 @@ def run_ci(
 
             # Regression: collect artifacts emitted by libFuzzer
             raw_crashes: list[RawCrash] = []
-            for path in _iter_corpus_files(artifacts_dir):
+            try:
+                artifact_paths = sorted(artifacts_dir.iterdir())[:MAX_OUT_FILES_PER_ATTEMPT]
+            except OSError:
+                artifact_paths = []
+            for path in artifact_paths:
+                if not is_artifact_name(path.name):
+                    continue
                 hint = kind_hint_from_name(path.name)
                 if hint == "slow":
                     continue
-                try:
-                    data = path.read_bytes()
-                except OSError:
+                data = _read_limited(path, MAX_ARTIFACT_BYTES)
+                if data is None:
                     continue
                 raw_crashes.append(
                     RawCrash(
@@ -241,23 +285,37 @@ def run_ci(
                 for crash in index.for_target(target.name):
                     if not crash.has_artifact:
                         continue
-                    crash_dir = index.crash_dir(crash.id)
-                    if crash_dir is None or not (crash_dir / "input").is_file():
+                    input_path = index.input_path(crash.id)
+                    data = _read_limited(input_path, MAX_ARTIFACT_BYTES)
+                    if data is None:
                         continue
-                    data = (crash_dir / "input").read_bytes()
                     single = backend.reproduce(
                         target, harness_path, data, timeout_seconds=target.timeout_seconds
                     )
-                    if single.exit_code != 0 or single.timed_out:
-                        raw_crashes.append(
-                            RawCrash(
-                                target=target.name,
-                                kind_hint="crash",
-                                data=data,
-                                worker_id=0,
-                                raw_name=f"repro-{crash.id}",
-                            )
+                    single_norm = normalize_output(
+                        single.output,
+                        kind_hint=crash.kind,
+                        timed_out=single.timed_out,
+                        project_root=workspace.root,
+                        timeout_seconds=target.timeout_seconds,
+                        confirmed=single.exit_code < 0,
+                    )
+                    if not is_reproduced(
+                        single_norm,
+                        output=single.output,
+                        exit_code=single.exit_code,
+                        timed_out=single.timed_out,
+                    ):
+                        continue
+                    raw_crashes.append(
+                        RawCrash(
+                            target=target.name,
+                            kind_hint="crash",
+                            data=data,
+                            worker_id=0,
+                            raw_name=f"repro-{crash.id}",
                         )
+                    )
 
             crash_ids: list[str] = []
             if raw_crashes:
@@ -309,7 +367,7 @@ def run_ci(
         meta["status"] = "failed"
         meta["error"] = str(exc)
         raise
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         meta["status"] = "failed"
         meta["error"] = f"{type(exc).__name__}: {exc}"
         raise

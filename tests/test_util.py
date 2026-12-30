@@ -137,3 +137,17 @@ def test_relative_to_root(tmp_path: Path):
     outside = tmp_path / "other.py"
     outside.write_text("")
     assert relative_to_root(outside, root) is None
+
+
+def test_parse_duration_rejects_non_finite_floats():
+
+    import pytest
+
+    from fuzzkit.errors import FuzzkitError
+    from fuzzkit.util import parse_duration
+
+    for value in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(FuzzkitError):
+            parse_duration(value)
+    assert parse_duration(0.5) == 1
+    assert parse_duration(2.9) == 2

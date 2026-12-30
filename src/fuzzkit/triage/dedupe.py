@@ -178,6 +178,7 @@ class CrashIndex:
         existing.signature = record.signature
         existing.exception_type = record.exception_type
         existing.message = record.message
+        existing.entry = record.entry
         existing.stack = record.stack
         existing.frames = record.frames
         existing.summary = record.summary
@@ -202,18 +203,33 @@ class CrashIndex:
         existing.has_artifact = existing.has_artifact or record.has_artifact
         return existing
 
-    def mark_fixed(self, target: str, run_id: str) -> list[CrashRecord]:
-        """Mark open crashes of *target* as fixed by a passing regression run."""
+    def mark_fixed(
+        self, target: str, run_id: str, *, only: set[str] | None = None
+    ) -> list[CrashRecord]:
+        """Mark open crashes of *target* as fixed by a passing regression run.
+
+        When *only* is given, crashes whose ids are not in it are left open
+        (e.g. known crashes whose input could not be replayed by CI).
+        """
         fixed: list[CrashRecord] = []
         for crash in self.crashes.values():
+            if only is not None and crash.id not in only:
+                continue
             if crash.target == target and crash.status == "open":
                 crash.status = "fixed"
                 crash.fixed_at = run_id
+                crash.regressed_at = None
                 fixed.append(crash)
         return fixed
 
     def rebuild_from_runs(self) -> None:
-        """Reconstruct the index from ``runs/*/crash-*/meta.json`` (latest wins)."""
+        """Reconstruct the index from run metadata (later runs win).
+
+        Crash ``meta.json`` files restore artifact details/regressions; CI run
+        ``meta.json`` files carry the authoritative ``fixed`` / ``regressed``
+        id lists, applied chronologically so the fixed/regressed state and
+        timestamps survive a rebuild.
+        """
         for run_id in self.workspace.list_run_ids():
             run_dir = self.workspace.run_dir(run_id)
             for meta_path in sorted(run_dir.glob("crash-*/meta.json")):
@@ -239,7 +255,51 @@ class CrashIndex:
                     self.crashes[record.id] = record
                     record.first_seen = first
                     record.runs = merged_runs
+            try:
+                run_meta = read_json(run_dir / "meta.json")
+            except (OSError, ValueError):
+                run_meta = None
+            if not isinstance(run_meta, dict):
+                run_meta = {}
+            fixed_ids = run_meta.get("fixed") or []
+            if isinstance(fixed_ids, list):
+                for crash_id in fixed_ids:
+                    fixed_record = (
+                        self.crashes.get(crash_id) if isinstance(crash_id, str) else None
+                    )
+                    if fixed_record is None:
+                        continue
+                    fixed_record.status = "fixed"
+                    fixed_record.fixed_at = run_id
+                    fixed_record.regressed_at = None
+            regressed_ids = run_meta.get("regressed") or []
+            if isinstance(regressed_ids, list):
+                for crash_id in regressed_ids:
+                    regressed_record = (
+                        self.crashes.get(crash_id) if isinstance(crash_id, str) else None
+                    )
+                    if regressed_record is None:
+                        continue
+                    regressed_record.status = "open"
+                    regressed_record.regressed_at = run_id
+                    regressed_record.fixed_at = None
         self.save()
+
+    def input_path(self, crash_id: str) -> Path | None:
+        """Return the saved input for *crash_id*.
+
+        Prefers the canonical cacheable copy under ``.fuzzkit/crashes/<id>/``
+        and falls back to ``runs/<run>/crash-<id>/input`` for older workspaces.
+        """
+        if not crash_id or crash_id in (".", "..") or "/" in crash_id or "\\" in crash_id:
+            return None
+        canonical = self.workspace.crashes_dir / crash_id / "input"
+        if canonical.is_file():
+            return canonical
+        crash_dir = self.crash_dir(crash_id)
+        if crash_dir is not None and (crash_dir / "input").is_file():
+            return crash_dir / "input"
+        return None
 
     def crash_dir(self, crash_id: str, run_id: str | None = None) -> Path | None:
         record = self.crashes.get(crash_id)

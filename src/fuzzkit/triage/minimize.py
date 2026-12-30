@@ -17,6 +17,7 @@ class MinimizeResult:
     minimized: bool
     stopped_early: bool
     confirmed: bool
+    final_crash: object | None = None
 
 
 def ddmin(
@@ -31,7 +32,9 @@ def ddmin(
 
     Returns ``(best, attempts, stopped_early)``.  ``best`` is always a value
     for which ``test`` returned ``True`` (or the original data if no smaller
-    variant was found).
+    variant was found).  Candidate results are cached: identical candidates
+    produced at different granularities are only replayed (and counted as an
+    attempt) once.
     """
     best = data
     if len(best) <= 1:
@@ -40,6 +43,7 @@ def ddmin(
     attempts = 0
     stopped_early = False
     granularity = 2
+    cache: dict[bytes, bool] = {}
     while len(best) >= 2:
         if attempts >= max_attempts or clock() - started >= max_seconds:
             stopped_early = True
@@ -50,14 +54,23 @@ def ddmin(
             break
         reduced = False
         for index in range(len(boundaries)):
-            if attempts >= max_attempts or clock() - started >= max_seconds:
-                stopped_early = True
-                break
             lo = boundaries[index]
             hi = boundaries[index + 1] if index + 1 < len(boundaries) else len(best)
             candidate = best[:lo] + best[hi:]
+            if candidate in cache:
+                if cache[candidate]:
+                    best = candidate
+                    granularity = max(granularity - 1, 2)
+                    reduced = True
+                    break
+                continue
+            if attempts >= max_attempts or clock() - started >= max_seconds:
+                stopped_early = True
+                break
+            outcome = bool(test(candidate))
+            cache[candidate] = outcome
             attempts += 1
-            if test(candidate):
+            if outcome:
                 best = candidate
                 granularity = max(granularity - 1, 2)
                 reduced = True
@@ -84,19 +97,25 @@ def minimize_input(
     ``check(candidate)`` must run the candidate and return the normalized
     crash (with a ``signature`` attribute) or ``None`` if it did not crash.
     The final input is re-verified to reproduce the same signature; otherwise
-    the original input is returned.
+    the original input is returned.  ``final_crash`` holds the crash object
+    returned by the final confirming replay (avoiding an extra replay).
     """
+    final_crash: list[object | None] = [None]
 
     def still_crashes(candidate: bytes) -> bool:
         result = check(candidate)
         if result is None:
             return False
-        return getattr(result, "signature", None) == original_signature
+        if getattr(result, "signature", None) != original_signature:
+            return False
+        final_crash[0] = result
+        return True
 
     shrunk, attempts, stopped_early = ddmin(
         data, still_crashes, max_attempts=max_attempts, max_seconds=max_seconds
     )
-    # Always confirm the result (covers the case where nothing was attempted)
+    # Always confirm the result (covers the case where nothing was attempted or
+    # the final candidate was served from the candidate cache).
     confirmed = still_crashes(shrunk)
     if not confirmed:
         shrunk = data
@@ -107,4 +126,5 @@ def minimize_input(
         minimized=shrunk != data and confirmed,
         stopped_early=stopped_early,
         confirmed=confirmed,
+        final_crash=final_crash[0] if confirmed else None,
     )

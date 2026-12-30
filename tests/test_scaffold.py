@@ -123,3 +123,39 @@ def test_init_on_demo_repo(demo_copy: Path):
         compile(source, "harness.py", "exec")
     config = FuzzkitConfig.load(demo_copy / "fuzzkit.yaml")
     assert {t.name for t in config.targets} == {"decode-escapes", "parse-packet"}
+
+
+def test_init_refuses_existing_harnesses_without_config(sample_project: Path):
+    init_project(sample_project)
+    (sample_project / "fuzzkit.yaml").unlink()
+    harness = sample_project / ".fuzzkit/targets/decode.py"
+    harness.write_text("# hand edited\n", encoding="utf-8")
+    with pytest.raises(FuzzkitError, match="Existing harnesses would be overwritten"):
+        init_project(sample_project)
+    assert harness.read_text(encoding="utf-8") == "# hand edited\n"
+    assert not (sample_project / "fuzzkit.yaml").exists()
+    init_project(sample_project, force=True)
+    assert "atheris.Setup" in harness.read_text(encoding="utf-8")
+    assert (sample_project / "fuzzkit.yaml").is_file()
+
+
+def test_init_force_validates_max_targets_first(sample_project: Path):
+    init_project(sample_project)
+    with pytest.raises(FuzzkitError, match="max-targets"):
+        init_project(sample_project, max_targets=0)
+
+
+def test_init_force_removes_stale_seeds(sample_project: Path):
+    init_project(sample_project)
+    seeds_dir = sample_project / ".fuzzkit/seeds"
+    stale = seeds_dir / "decode" / "old-seed.bin"
+    stale.write_bytes(b"old")
+    stale_target = seeds_dir / "removed-target" / "seed.bin"
+    stale_target.parent.mkdir(parents=True)
+    stale_target.write_bytes(b"old")
+    init_project(sample_project, force=True)
+    assert not stale.exists()
+    assert not stale_target.parent.exists()
+    # --force --no-seeds also clears the old generated corpus.
+    init_project(sample_project, force=True, with_seeds=False)
+    assert not seeds_dir.exists()

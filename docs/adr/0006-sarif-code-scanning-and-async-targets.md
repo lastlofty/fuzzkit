@@ -22,13 +22,30 @@ handlers unfuzzed.
      `defaultConfiguration.level = "error"` and tags `security`, `fuzzing`,
      and the crash kind.
    - One result per unique crash in the run.  `partialFingerprints` carries
-     `fuzzkitCrashId/v1 = <crash-id>` so Code Scanning keeps alert identity
-     across runs and commits.
-   - The primary location is the top user frame from the normalized stack
-     (relative repository path, 1-based line) with `logicalLocations` naming
-     the function.  Unsafe URIs (absolute paths, `..`, URI schemes) are
-     skipped.  Frame-less crashes (timeout/OOM) point at
-     `.fuzzkit/runs/<run-id>/crash-<id>/input`.
+     `fuzzkitCrashId/v1 = <crash-id>` for other SARIF consumers and joins.
+     GitHub Code Scanning does not use this custom key for alert identity:
+     it matches alerts primarily by `primaryLocationLineHash`, computed from
+     the repository file, so the fingerprint must not be described as
+     preserving Code Scanning alert identity across runs or commits.
+   - The primary location is the crashing user frame from the normalized
+     stack (relative repository path, 1-based line) with `logicalLocations`
+     naming the function.  Python tracebacks are stored outermost -> innermost,
+     so exceptions select the last (innermost) user frame, falling back to the
+     last non-harness frame; sanitizer and signal stacks are crash-frame-first,
+     so they keep the first user frame.  Unsafe URIs (absolute paths, `.`/`..`
+     path segments, URI schemes) are skipped.  Frame-less crashes (timeout/OOM)
+     prefer the target harness file at line 1;
+     `.fuzzkit/runs/<run-id>/crash-<id>/input` is used only when no harness
+     path is available (run
+     directories are gitignored and absent in CI, so the harness path is the
+     stable repository path).  Rule names are truncated to GitHub's 255-char
+     limit while rule ids stay full.
+   - `render_sarif(ctx, path_prefix=...)` and `write_reports(...,
+     path_prefix=...)` accept a validated repository-relative prefix (for
+     example the Action's `working-directory`) applied to every relative
+     location URI before percent-encoding, so projects in a subdirectory emit
+     repository-root-relative paths.  The CLI exposes this as `--path-prefix`
+     on `report` and `ci`.
    - A passing CI run emits zero results; fixed ids are still listed in
      `runs[0].properties.fixedCrashIds`, which lets Code Scanning close
      alerts and keeps run metadata inspectable.  The generated document uses
@@ -51,15 +68,32 @@ handlers unfuzzed.
      produce a warning instead of failing the build.
    - Report files are copied to `$RUNNER_TEMP` by a small step that reads
      `.fuzzkit/latest_run` and exports `markdown`/`sarif` step outputs; this
-     avoids path globbing in composite action inputs.
+     avoids path globbing in composite action inputs.  Report collection,
+     artifact upload and SARIF upload run with `if: always()` so they still
+     execute after `fuzzkit ci` exits 1 on regressions.
+   - Atheris is installed for both `local` and `auto` backends (auto can fall
+     back to local).
+   - The cache stores `.fuzzkit/corpus` and `.fuzzkit/crashes`, which holds
+     `index.json` alongside canonical crash inputs at
+     `.fuzzkit/crashes/<id>/input`.  The primary cache key includes the stable
+     config/harness hash plus `github.run_id`-`github.run_attempt`, because
+     `actions/cache` entries are immutable; updated corpus/crash inputs are
+     therefore saved on each run while `restore-keys` keep the stable
+     `fuzzkit-<os>-<cache-key>-` and `fuzzkit-<os>-` prefixes.
+   - When `working-directory` is not `.`/empty, the action passes it to
+     `fuzzkit ci` as `--path-prefix` so SARIF artifact URIs are
+     repository-root-relative for Code Scanning.
 4. **Async targets**: `discover()` accepts `ast.AsyncFunctionDef` (sync and
    async methods, `@staticmethod`, `@classmethod`).  `Candidate.is_async`
    records it and `generate_harness()` imports `asyncio` and wraps the call
    as `asyncio.run(...)`; expected validation exceptions remain caught around
    the wrapped call.  `async` generators are still excluded as generators.
-5. Tests cover SARIF shape (rules, indices, locations, fallback location,
-   fingerprints, empty results for fixed CI runs), CLI format selection,
-   async discovery and generated harnesses.
+5. Tests cover SARIF shape (rules, indices, innermost exception vs first
+   sanitizer/signal locations, unsafe URI rejection, fallback location,
+   fingerprint/rule-name limits, path prefixes, empty results for fixed CI
+   runs), CLI format selection and `--path-prefix`, `run` exit code 1 on
+   crashes, CI report rendering without bogus fuzz zero-stats, action cache
+   key/atheris/path-prefix wiring, async discovery and generated harnesses.
 
 ## Consequences
 

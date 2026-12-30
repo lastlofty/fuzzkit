@@ -6,7 +6,6 @@ import pytest
 
 from fuzzkit.analyze.candidates import (
     Candidate,
-    Excluded,
     ParamInfo,
     TypeSpec,
     assign_unique_names,
@@ -40,8 +39,8 @@ ALIASES = {
     ("expr", "kind", "described"),
     [
         ("bytes", "bytes", "bytes"),
-        ("bytearray", "bytes", "bytes"),
-        ("memoryview", "bytes", "bytes"),
+        ("bytearray", "bytearray", "bytearray"),
+        ("memoryview", "memoryview", "memoryview"),
         ("str", "str", "str"),
         ("int", "int", "int"),
         ("float", "float", "float"),
@@ -51,7 +50,7 @@ ALIASES = {
         ("list", "list", "list[str]"),
         ("Sequence[bytes]", "list", "list[bytes]"),
         ("set[int]", "set", "set[int]"),
-        ("frozenset[str]", "set", "set[str]"),
+        ("frozenset[str]", "frozenset", "frozenset[str]"),
         ("Set[bytes]", "set", "set[bytes]"),
         ("tuple[int, str]", "tuple", "tuple[int, str]"),
         ("Tuple[int, ...]", "tuple_var", "tuple[int, ...]"),
@@ -210,7 +209,7 @@ def test_candidate_parameter_kinds_and_types(tmp_path: Path):
         ),
         encoding="utf-8",
     )
-    candidates, excluded = discover(tmp_path, include_excluded=True)
+    candidates, _excluded = discover(tmp_path, include_excluded=True)
     assert [c.qualname for c in candidates] == ["complex_sig"]
     params = candidates[0].params
     assert [(p.name, p.kind, p.type.describe() if p.type else None, p.has_default) for p in params] == [
@@ -483,3 +482,447 @@ def test_assign_unique_names():
     assert [x.name for x in chosen] == ["parse", "two-parse", "parse-parse", "Class-run-thing"]
     limited = assign_unique_names([make("parse", "pkg.one", "parse")], limit=0)
     assert len(limited) == 1
+
+
+def test_needs_keywords_after_skipped_positional(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        textwrap.dedent(
+            '''\
+            def parse(data: bytes, mode: object = None, verbose: bool = False) -> int:
+                return len(data) + int(verbose)
+
+            def posonly(data: bytes, /, extra: bytes) -> int:
+                return len(data) + len(extra)
+
+            def skip_posonly(first: object = None, /, data: bytes = b"") -> int:
+                return len(data)
+            '''
+        ),
+        encoding="utf-8",
+    )
+    candidates, excluded = discover(tmp_path, include_excluded=True)
+    by_name = {c.function_name: c for c in candidates}
+    assert set(by_name) == {"parse", "posonly"}
+    assert by_name["parse"].needs_keywords is True
+    assert [(p.name, p.kind) for p in by_name["parse"].params] == [
+        ("data", "positional"),
+        ("verbose", "positional"),
+    ]
+    assert by_name["posonly"].needs_keywords is False
+    assert [(p.name, p.kind) for p in by_name["posonly"].params] == [
+        ("data", "posonly"),
+        ("extra", "positional"),
+    ]
+    reasons = {e.qualname: e.reason for e in excluded}
+    assert "positional-only" in reasons["skip_posonly"]
+
+
+def test_exception_index_resolves_reexports_and_subclasses(tmp_path: Path):
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "errors.py").write_text(
+        textwrap.dedent(
+            '''\
+            class ParseError(ValueError):
+                pass
+
+            class NotAnError:
+                pass
+            '''
+        ),
+        encoding="utf-8",
+    )
+    (pkg / "handler.py").write_text(
+        textwrap.dedent(
+            '''\
+            from .errors import ParseError
+            from .errors import ParseError as AliasedError
+
+            class WrappedError(ParseError):
+                pass
+
+            class FakeError(NotAnError):
+                pass
+
+            def parse(data: bytes) -> bytes:
+                if data == b"x":
+                    raise ParseError("bad")
+                return data
+
+            def parse_fake(data: bytes) -> bytes:
+                if data == b"x":
+                    raise FakeError()
+                return data
+            '''
+        ),
+        encoding="utf-8",
+    )
+    (pkg / "reexport.py").write_text(
+        textwrap.dedent(
+            '''\
+            from .errors import ParseError as PublicParseError
+
+            def run(data: bytes) -> bytes:
+                if data == b"x":
+                    raise PublicParseError("bad")
+                return data
+            '''
+        ),
+        encoding="utf-8",
+    )
+    candidates, _ = discover(tmp_path)
+    by_qual = {c.qualname: c for c in candidates}
+    assert set(by_qual) == {"parse", "parse_fake", "run"}
+    expected = ["WrappedError", "ParseError", "AliasedError"]
+    assert by_qual["parse"].expected_exceptions == expected
+    assert by_qual["parse_fake"].expected_exceptions == expected
+    assert "FakeError" not in by_qual["parse_fake"].expected_exceptions
+    assert by_qual["run"].expected_exceptions == ["PublicParseError"]
+
+
+def test_type_aliases_annotated_and_new_kinds(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        textwrap.dedent(
+            '''\
+            from typing import Annotated, TypeAlias
+            from typing_extensions import Annotated as Ann
+
+            Payload = bytes
+            Table = dict
+            type Names = list[str]
+            Config: TypeAlias = dict[str, int]
+            Empty = tuple[()]
+
+            def parse_aliases(a: Table[str, int], b: Names, c: Config, d: Empty) -> None:
+                pass
+
+            def parse_annotated(a: Annotated[bytes, "meta"], b: Ann[int, object()]) -> None:
+                pass
+
+            def parse_scalars(a: Payload, b: bytearray, c: memoryview, d: frozenset[str]) -> None:
+                pass
+            '''
+        ),
+        encoding="utf-8",
+    )
+    candidates, _ = discover(tmp_path)
+    by_name = {c.function_name: c for c in candidates}
+    assert set(by_name) == {"parse_aliases", "parse_annotated", "parse_scalars"}
+    assert [p.type.describe() for p in by_name["parse_aliases"].params] == [
+        "dict[str, int]",
+        "list[str]",
+        "dict[str, int]",
+        "tuple[()]",
+    ]
+    assert [p.type.describe() for p in by_name["parse_annotated"].params] == ["bytes", "int"]
+    assert [p.type.describe() for p in by_name["parse_scalars"].params] == [
+        "bytes",
+        "bytearray",
+        "memoryview",
+        "frozenset[str]",
+    ]
+
+
+def test_recursive_type_alias_is_rejected(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        textwrap.dedent(
+            '''\
+            Loop = "Loop"
+            Tree = list["Tree"]
+
+            def parse_loop(data: Loop) -> None:
+                pass
+
+            def parse_tree(data: Tree) -> None:
+                pass
+
+            def parse_ok(data: bytes) -> None:
+                pass
+            '''
+        ),
+        encoding="utf-8",
+    )
+    candidates, excluded = discover(tmp_path, include_excluded=True)
+    assert [c.qualname for c in candidates] == ["parse_ok"]
+    reasons = {e.qualname: e.reason for e in excluded}
+    assert "unsupported type" in reasons["parse_loop"]
+    assert "unsupported type" in reasons["parse_tree"]
+
+
+def test_io_detection_with_aliases_and_nested_functions(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        textwrap.dedent(
+            '''\
+            import os as operating_system
+            from subprocess import run as spawn
+            from urllib.request import urlopen as fetch_url
+            from urllib.parse import urlparse
+            import pathlib
+
+            def aliased_shell(data: bytes) -> int:
+                operating_system.system("echo hi")
+                return len(data)
+
+            def aliased_subprocess(data: bytes) -> int:
+                spawn(["true"])
+                return len(data)
+
+            def aliased_url(data: bytes) -> int:
+                fetch_url("https://example.com")
+                return len(data)
+
+            def nested_open(data: bytes) -> int:
+                def inner() -> None:
+                    open("secret.txt")
+                inner()
+                return len(data)
+
+            def path_call(data: bytes) -> int:
+                return len(pathlib.Path("x").read_text())
+
+            def harmless_urlparse(data: bytes) -> int:
+                urlparse("https://example.com")
+                return len(data)
+
+            class Handler:
+                def execute(self, data: bytes) -> int:
+                    return len(data)
+
+                def parse(self, data: bytes) -> int:
+                    return self.execute(data)
+            '''
+        ),
+        encoding="utf-8",
+    )
+    candidates, excluded = discover(tmp_path, include_excluded=True)
+    assert {c.qualname for c in candidates} == {
+        "harmless_urlparse",
+        "Handler.execute",
+        "Handler.parse",
+    }
+    reasons = {e.qualname: e.reason for e in excluded}
+    for name in ("aliased_shell", "aliased_subprocess", "aliased_url", "nested_open", "path_call"):
+        assert "io/network/db" in reasons[name], name
+    assert "os.system" in reasons["aliased_shell"]
+    assert "read_text" in reasons["path_call"]
+
+
+def test_dataclass_field_variants_and_class_bases(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        textwrap.dedent(
+            '''\
+            from dataclasses import dataclass, field
+            from dataclasses import dataclass as dc
+            from typing import ClassVar, Generic, Protocol, TypeVar
+
+            @dataclass
+            class NeedsField:
+                x: int = field()
+                def parse(self, data: bytes) -> int:
+                    return len(data)
+
+            @dataclass
+            class HasFieldDefault:
+                x: int = field(default=1)
+                def parse(self, data: bytes) -> int:
+                    return len(data)
+
+            @dataclass
+            class HasFactory:
+                x: list[int] = field(default_factory=list)
+                def parse(self, data: bytes) -> int:
+                    return len(data)
+
+            @dataclass
+            class HasClassVar:
+                x: ClassVar[int]
+                def parse(self, data: bytes) -> int:
+                    return len(data)
+
+            @dataclass(init=False)
+            class InitFalse:
+                x: int
+                def parse(self, data: bytes) -> int:
+                    return len(data)
+
+            @dc
+            class AliasedDC:
+                x: int
+                def parse(self, data: bytes) -> int:
+                    return len(data)
+
+            class WithNew:
+                def __new__(cls, x: int):
+                    return super().__new__(cls)
+                def parse(self, data: bytes) -> int:
+                    return len(data)
+
+            class GoodNew:
+                def __new__(cls):
+                    return super().__new__(cls)
+                def parse(self, data: bytes) -> int:
+                    return len(data)
+
+            class MyProto(Protocol):
+                def parse(self, data: bytes) -> int: ...
+
+            class PlainBase:
+                pass
+
+            class GoodChild(PlainBase):
+                def parse(self, data: bytes) -> int:
+                    return len(data)
+
+            class NeedsArgBase:
+                def __init__(self, x: int):
+                    self.x = x
+
+            class BadChild(NeedsArgBase):
+                def parse(self, data: bytes) -> int:
+                    return len(data)
+
+            T = TypeVar("T")
+            class GenericBox(Generic[T]):
+                def parse(self, data: bytes) -> int:
+                    return len(data)
+            '''
+        ),
+        encoding="utf-8",
+    )
+    candidates, excluded = discover(tmp_path, include_excluded=True)
+    allowed = {
+        "HasFieldDefault.parse",
+        "HasFactory.parse",
+        "HasClassVar.parse",
+        "InitFalse.parse",
+        "GoodNew.parse",
+        "GoodChild.parse",
+        "GenericBox.parse",
+    }
+    blocked = {
+        "NeedsField.parse",
+        "AliasedDC.parse",
+        "WithNew.parse",
+        "MyProto.parse",
+        "BadChild.parse",
+    }
+    assert {c.qualname for c in candidates} == allowed
+    reasons = {e.qualname: e.reason for e in excluded}
+    for name in blocked:
+        assert "is not trivially constructible" in reasons[name], name
+
+
+def test_conditional_and_duplicate_definitions(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        textwrap.dedent(
+            '''\
+            import sys
+
+            def parse(data: bytes) -> int:
+                return len(data)
+
+            if sys.version_info >= (3, 0):
+                def version_only(data: bytes) -> int:
+                    return len(data)
+
+            if True:
+                def parse(data: bytes) -> int:
+                    return len(data)
+
+            if False:
+                def never_defined(data: bytes) -> int:
+                    return len(data)
+
+            try:
+                def fallback(data: bytes) -> int:
+                    return len(data)
+            except ImportError:
+                def fallback(data: bytes) -> int:
+                    return 0
+            '''
+        ),
+        encoding="utf-8",
+    )
+    candidates, excluded = discover(tmp_path, include_excluded=True)
+    assert [c.qualname for c in candidates] == ["parse", "fallback"]
+    assert excluded == []
+
+
+def test_bom_and_pep263_encodings(tmp_path: Path):
+    (tmp_path / "bom.py").write_bytes(
+        "\ufeffdef bom_parse(data: bytes) -> int:\n    return len(data)\n".encode("utf-8")
+    )
+    (tmp_path / "latin.py").write_bytes(
+        b"# -*- coding: latin-1 -*-\n# caf\xe9\ndef latin_parse(data: bytes) -> int:\n    return len(data)\n"
+    )
+    candidates, _ = discover(tmp_path)
+    assert sorted(c.qualname for c in candidates) == ["bom_parse", "latin_parse"]
+
+
+def test_assign_unique_names_case_insensitive():
+    def make(qualname, module, name):
+        return Candidate(
+            name=name,
+            qualname=qualname,
+            module=module,
+            file="x.py",
+            lineno=1,
+            params=[ParamInfo("data", TypeSpec("bytes"))],
+        )
+
+    chosen = assign_unique_names(
+        [make("Parse", "pkg.one", "Parse"), make("parse", "pkg.two", "parse"), make("PARSE", "pkg.three", "PARSE")],
+        limit=3,
+    )
+    names = [c.name for c in chosen]
+    assert len({n.casefold() for n in names}) == 3
+    assert names[0] == "Parse"
+    assert names[1] == "two-parse"
+    assert names[2] == "three-PARSE"
+
+
+def test_io_detection_self_attribute_chains_and_os_open(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        textwrap.dedent(
+            '''\
+            import os
+            import io
+
+            class Store:
+                def __init__(self):
+                    self.db = object()
+                    self.handlers = [object()]
+
+                def execute(self, data: bytes) -> int:
+                    return len(data)
+
+                def parse(self, data: bytes) -> int:
+                    self.db.execute(data)
+                    self.handlers[0].execute(data)
+                    return self.execute(data)
+
+            def os_open(data: bytes) -> int:
+                fd = os.open("secret", 0)
+                return len(data) + fd
+
+            def io_open(data: bytes) -> int:
+                handle = io.open("secret")
+                return len(data) + (1 if handle else 0)
+
+            def module_open(data: bytes) -> int:
+                import builtins
+                builtins.open("secret")
+                return len(data)
+            '''
+        ),
+        encoding="utf-8",
+    )
+    candidates, excluded = discover(tmp_path, include_excluded=True)
+    assert {c.qualname for c in candidates} == {"Store.execute", "Store.parse"}
+    reasons = {e.qualname: e.reason for e in excluded}
+    for name in ("os_open", "io_open", "module_open"):
+        assert "io/network/db" in reasons[name], name
+    assert "os.open" in reasons["os_open"]
+    assert "io.open" in reasons["io_open"]
+    assert "open" in reasons["module_open"]

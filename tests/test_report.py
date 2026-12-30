@@ -232,6 +232,7 @@ def test_empty_fuzz_report_context_and_renderers(tmp_path: Path):
     assert "| Corpus entries | 5 (+2 new) |" in md
     assert "## Targets & coverage" in md
     assert "### `parse`" in md
+    assert "Executions: 12,345" in md
     assert "Coverage: 40 edges / 80 features" in md
     assert "Coverage growth (edges over time, sampled):" in md
     assert "min 5 -> max 40 edges" in md
@@ -256,6 +257,8 @@ def test_empty_fuzz_report_context_and_renderers(tmp_path: Path):
     assert "Unreproduced artifacts" in html
     assert "Nothing new found in this run." in html
     assert "Target <code>parse</code>" in html
+    assert '<div class="label">Executions</div>' in html
+    assert '<div class="label">Coverage</div>' in html
     assert "{%" not in html and "{{" not in html
     assert run_dir == workspace.run_dir(RUN_ID)
 
@@ -490,9 +493,20 @@ def test_ci_report_rendering(tmp_path: Path):
     assert ctx["fixed_ids"] == ["fix00001"]
     assert ctx["regressed_ids"] == ["abc12345"]
 
+    for target in ctx["targets"]:
+        assert target["stats"] == {}
+        assert target["workers"] == []
+        assert target["chart"] == []
+        assert target["has_chart"] is False
+        assert target["max_cov"] == 0
+        assert target["max_ft"] == 0
+
     md = render_markdown(ctx)
     assert "| Kind | ci |" in md
     assert "| Inputs replayed | 7 |" in md
+    # CI stats.json holds CiTargetResult dicts, not fuzz statistics.
+    assert "Executions:" not in md
+    assert "Coverage:" not in md
     assert "| Unique crashes | 1 |" in md
     assert "| Fixed in this run | 1 |" in md
     assert "| Regressed in this run | 1 |" in md
@@ -507,6 +521,8 @@ def test_ci_report_rendering(tmp_path: Path):
     assert "Inputs replayed" in html
     assert "Regressed (1)" in html
     assert "regressed" in html
+    assert "Executions" not in html
+    assert "Coverage growth" not in html
 
 
 def test_sparkline_svg_edge_cases():
@@ -535,8 +551,8 @@ def test_sarif_export_rules_locations_and_fingerprints(tmp_path: Path):
             frames=[
                 {"file": "/fuzz/harness.py", "line": 21, "function": "TestOneInput", "is_user": False, "is_harness": True},
                 {"file": "/etc/passwd", "line": 1, "function": "leak", "is_user": True, "is_harness": False},
-                {"file": "src/mod.py", "line": 10, "function": "parse", "is_user": True, "is_harness": False},
                 {"file": "src/mod.py", "line": 99, "function": "caller", "is_user": True, "is_harness": False},
+                {"file": "src/mod.py", "line": 10, "function": "parse", "is_user": True, "is_harness": False},
             ],
         ),
     )
@@ -589,10 +605,36 @@ def test_sarif_export_rules_locations_and_fingerprints(tmp_path: Path):
     assert rules[exception["ruleId"]]["defaultConfiguration"]["level"] == "error"
     assert "security" in rules[exception["ruleId"]]["properties"]["tags"]
 
+    # Frame-less crashes fall back to the stable harness location, not the
+    # run-specific artifact path (GitHub computes fingerprints from repo files).
     timeout = results["time0001"]
     fallback = timeout["locations"][0]["physicalLocation"]
-    assert fallback["artifactLocation"]["uri"] == f".fuzzkit/runs/{RUN_ID}/crash-time0001/input"
+    assert fallback["artifactLocation"]["uri"] == ".fuzzkit/targets/parse.py"
     assert fallback["region"] == {"startLine": 1}
+
+    # Unknown targets without a harness mapping still get a safe relative URI.
+    unknown = _crash_payload("unk00001", target="missing-target", frames=[])
+    unknown_dir = run_dir / "crash-unk00001"
+    unknown_dir.mkdir()
+    (unknown_dir / "meta.json").write_text(json.dumps(unknown), encoding="utf-8")
+    ctx = build_report_context(workspace, RUN_ID)
+    doc = json.loads(render_sarif(ctx))
+    unknown_result = next(
+        result
+        for result in doc["runs"][0]["results"]
+        if result["partialFingerprints"][FINGERPRINT_KEY] == "unk00001"
+    )
+    fallback = unknown_result["locations"][0]["physicalLocation"]
+    assert fallback["artifactLocation"]["uri"] == f".fuzzkit/runs/{RUN_ID}/crash-unk00001/input"
+
+    # GitHub limits rule descriptions to 1024 characters.
+    rule = next(
+        rule
+        for rule in doc["runs"][0]["tool"]["driver"]["rules"]
+        if rule["id"] == "fuzzkit/parse-packet/deadbeef"
+    )
+    assert len(rule["fullDescription"]["text"]) <= 1024
+    assert "detected a crash" in rule["fullDescription"]["text"]
 
 
 def test_sarif_empty_results_for_fixed_crashes(tmp_path: Path):
@@ -652,3 +694,329 @@ def test_write_reports_formats_and_errors(tmp_path: Path):
         write_reports(workspace, RUN_ID, formats=("pdf",))
     with pytest.raises(FuzzkitError, match="not found"):
         write_reports(workspace, "missing-run")
+
+
+def test_sarif_exception_uses_innermost_frame_and_sanitizer_uses_first():
+    ctx = {
+        "run_id": RUN_ID,
+        "kind": "fuzz",
+        "status": "completed",
+        "targets": [{"name": "parse", "harness": ".fuzzkit/targets/parse.py"}],
+        "crashes": [
+            {
+                "id": "exc00001",
+                "target": "parse",
+                "kind": "exception",
+                "summary": "ValueError: boom",
+                "frames": [
+                    {
+                        "file": "pkg/outer.py",
+                        "line": 42,
+                        "function": "outer",
+                        "is_user": True,
+                        "is_harness": False,
+                    },
+                    {
+                        "file": "pkg/inner.py",
+                        "line": 7,
+                        "function": "inner",
+                        "is_user": True,
+                        "is_harness": False,
+                    },
+                ],
+            },
+            {
+                "id": "san00001",
+                "target": "parse",
+                "kind": "sanitizer",
+                "summary": "AddressSanitizer",
+                "frames": [
+                    {
+                        "file": "pkg/crash.py",
+                        "line": 11,
+                        "function": "boom",
+                        "is_user": True,
+                        "is_harness": False,
+                    },
+                    {
+                        "file": "pkg/outer.py",
+                        "line": 42,
+                        "function": "outer",
+                        "is_user": True,
+                        "is_harness": False,
+                    },
+                ],
+            },
+            {
+                "id": "sig00001",
+                "target": "parse",
+                "kind": "signal",
+                "summary": "SIGSEGV",
+                "frames": [
+                    {
+                        "file": "pkg/crash.py",
+                        "line": 13,
+                        "function": "segv",
+                        "is_user": True,
+                        "is_harness": False,
+                    },
+                    {
+                        "file": "pkg/main.py",
+                        "line": 1,
+                        "function": "main",
+                        "is_user": True,
+                        "is_harness": False,
+                    },
+                ],
+            },
+            {
+                "id": "nonuser1",
+                "target": "parse",
+                "kind": "exception",
+                "summary": "ValueError",
+                "frames": [
+                    {
+                        "file": "pkg/first.py",
+                        "line": 1,
+                        "function": "first",
+                        "is_user": False,
+                        "is_harness": False,
+                    },
+                    {
+                        "file": "pkg/last.py",
+                        "line": 2,
+                        "function": "last",
+                        "is_user": False,
+                        "is_harness": False,
+                    },
+                ],
+            },
+        ],
+    }
+    doc = json.loads(render_sarif(ctx))
+    results = {
+        result["partialFingerprints"][FINGERPRINT_KEY]: result
+        for result in doc["runs"][0]["results"]
+    }
+
+    exc_location = results["exc00001"]["locations"][0]
+    assert exc_location["physicalLocation"]["artifactLocation"]["uri"] == "pkg/inner.py"
+    assert exc_location["physicalLocation"]["region"]["startLine"] == 7
+    assert exc_location["logicalLocations"][0]["fullyQualifiedName"] == "inner"
+
+    for crash_id, uri, line in (
+        ("san00001", "pkg/crash.py", 11),
+        ("sig00001", "pkg/crash.py", 13),
+    ):
+        location = results[crash_id]["locations"][0]
+        assert location["physicalLocation"]["artifactLocation"]["uri"] == uri
+        assert location["physicalLocation"]["region"]["startLine"] == line
+
+    # Without user frames, exceptions fall back to the last non-harness frame.
+    nonuser = results["nonuser1"]["locations"][0]["physicalLocation"]
+    assert nonuser["artifactLocation"]["uri"] == "pkg/last.py"
+    assert nonuser["region"]["startLine"] == 2
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "..",
+        ".",
+        "foo/..",
+        "foo/../bar.py",
+        "foo/./bar.py",
+        "/etc/passwd",
+        "C:\\src\\mod.py",
+        "file:///tmp/x.py",
+        "https:evil",
+    ],
+)
+def test_sarif_skips_unsafe_frame_uris(bad_path: str):
+    ctx = {
+        "run_id": RUN_ID,
+        "kind": "fuzz",
+        "status": "completed",
+        "targets": [{"name": "parse", "harness": ".fuzzkit/targets/parse.py"}],
+        "crashes": [
+            {
+                "id": "bad00001",
+                "target": "parse",
+                "kind": "exception",
+                "summary": "boom",
+                "frames": [
+                    {
+                        "file": "src/safe.py",
+                        "line": 5,
+                        "function": "safe",
+                        "is_user": True,
+                        "is_harness": False,
+                    },
+                    {
+                        "file": bad_path,
+                        "line": 9,
+                        "function": "bad",
+                        "is_user": True,
+                        "is_harness": False,
+                    },
+                ],
+            }
+        ],
+    }
+    doc = json.loads(render_sarif(ctx))
+    location = doc["runs"][0]["results"][0]["locations"][0]["physicalLocation"]
+    assert location["artifactLocation"]["uri"] == "src/safe.py"
+    assert location["region"]["startLine"] == 5
+
+
+def test_sarif_all_unsafe_frames_use_harness_fallback():
+    ctx = {
+        "run_id": RUN_ID,
+        "kind": "fuzz",
+        "status": "completed",
+        "targets": [{"name": "parse", "harness": ".fuzzkit/targets/parse.py"}],
+        "crashes": [
+            {
+                "id": "bad00002",
+                "target": "parse",
+                "kind": "exception",
+                "summary": "boom",
+                "frames": [
+                    {
+                        "file": "..",
+                        "line": 1,
+                        "function": "one",
+                        "is_user": True,
+                        "is_harness": False,
+                    },
+                    {
+                        "file": "foo/..",
+                        "line": 2,
+                        "function": "two",
+                        "is_user": True,
+                        "is_harness": False,
+                    },
+                    {
+                        "file": "/abs/path.py",
+                        "line": 3,
+                        "function": "three",
+                        "is_user": True,
+                        "is_harness": False,
+                    },
+                ],
+            }
+        ],
+    }
+    doc = json.loads(render_sarif(ctx))
+    location = doc["runs"][0]["results"][0]["locations"][0]["physicalLocation"]
+    assert location["artifactLocation"]["uri"] == ".fuzzkit/targets/parse.py"
+    assert location["region"]["startLine"] == 1
+
+
+def test_sarif_rule_name_truncated_while_id_stays_stable():
+    target = "parse-" + "x" * 300
+    crash_id = "long0001"
+    ctx = {
+        "run_id": RUN_ID,
+        "kind": "fuzz",
+        "status": "completed",
+        "targets": [{"name": target, "harness": ".fuzzkit/targets/parse.py"}],
+        "crashes": [
+            {
+                "id": crash_id,
+                "target": target,
+                "kind": "exception",
+                "summary": "ValueError: boom",
+                "frames": [],
+            }
+        ],
+    }
+    doc = json.loads(render_sarif(ctx))
+    rule = doc["runs"][0]["tool"]["driver"]["rules"][0]
+    assert len(rule["name"]) <= 255
+    assert rule["name"] == f"Fuzzkit_{target}_{crash_id}".replace("-", "_")[:255]
+    assert rule["id"] == f"fuzzkit/{target}/{crash_id}"
+    assert len(rule["id"]) > 255
+
+
+def test_sarif_and_write_reports_path_prefix(tmp_path: Path):
+    workspace = Workspace(tmp_path)
+    run_dir = _write_run(workspace, RUN_ID, {}, _fuzz_stats())
+    crash_dir = run_dir / "crash-pfx00001"
+    crash_dir.mkdir()
+    write_json(
+        crash_dir / "meta.json",
+        _crash_payload(
+            "pfx00001",
+            frames=[
+                {
+                    "file": "src/my mod.py",
+                    "line": 12,
+                    "function": "parse",
+                    "is_user": True,
+                    "is_harness": False,
+                }
+            ],
+        ),
+    )
+    timeout_dir = run_dir / "crash-tmo00001"
+    timeout_dir.mkdir()
+    write_json(
+        timeout_dir / "meta.json",
+        _crash_payload("tmo00001", kind="timeout", summary="Timeout", frames=[]),
+    )
+    unknown_dir = run_dir / "crash-unk00001"
+    unknown_dir.mkdir()
+    write_json(
+        unknown_dir / "meta.json",
+        _crash_payload("unk00001", target="missing-target", frames=[]),
+    )
+
+    ctx = build_report_context(workspace, RUN_ID)
+
+    def locations(prefix: str | None) -> dict[str, dict]:
+        doc = json.loads(render_sarif(ctx, path_prefix=prefix))
+        return {
+            result["partialFingerprints"][FINGERPRINT_KEY]: result["locations"][0][
+                "physicalLocation"
+            ]
+            for result in doc["runs"][0]["results"]
+        }
+
+    prefixed = locations("  sub\\pkg/  ")
+    assert prefixed["pfx00001"]["artifactLocation"]["uri"] == "sub/pkg/src/my%20mod.py"
+    assert prefixed["tmo00001"]["artifactLocation"]["uri"] == (
+        "sub/pkg/.fuzzkit/targets/parse.py"
+    )
+    assert prefixed["unk00001"]["artifactLocation"]["uri"] == (
+        f"sub/pkg/.fuzzkit/runs/{RUN_ID}/crash-unk00001/input"
+    )
+
+    for prefix in (None, "", "   ", ".", "./"):
+        unchanged = locations(prefix)
+        assert unchanged["pfx00001"]["artifactLocation"]["uri"] == "src/my%20mod.py"
+        assert unchanged["tmo00001"]["artifactLocation"]["uri"] == (
+            ".fuzzkit/targets/parse.py"
+        )
+
+    out_dir = tmp_path / "prefix-out"
+    written = write_reports(
+        workspace, RUN_ID, formats=("sarif",), output_dir=out_dir, path_prefix="sub/pkg"
+    )
+    data = json.loads(written["sarif"].read_text(encoding="utf-8"))
+    uri = data["runs"][0]["results"][0]["locations"][0]["physicalLocation"][
+        "artifactLocation"
+    ]["uri"]
+    assert uri.startswith("sub/pkg/")
+
+    for bad in ("/abs", "..", "foo/..", "foo/./bar", "C:\\abs", "https:evil"):
+        with pytest.raises(FuzzkitError, match="path-prefix"):
+            render_sarif(ctx, path_prefix=bad)
+        with pytest.raises(FuzzkitError, match="path-prefix"):
+            write_reports(
+                workspace,
+                RUN_ID,
+                formats=("md",),
+                output_dir=tmp_path / "bad-out",
+                path_prefix=bad,
+            )

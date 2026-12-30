@@ -93,3 +93,74 @@ def test_write_seeds(sample_project: Path):
             assert path.is_file()
             assert path.stat().st_size > 0
             assert path.parent == workspace.target_seeds_dir(name)
+
+
+def test_seed_items_skips_symlinked_fixtures(sample_project: Path, tmp_path: Path):
+    outside = tmp_path / "outside-secret.bin"
+    outside.write_bytes(b"top-secret-host-data")
+    link = sample_project / "tests" / "fixtures" / "escape.bin"
+    link.symlink_to(outside)
+    items = seed_items(sample_project, _candidate(sample_project, "decode"))
+    values = [data for _, data in items]
+    assert b"top-secret-host-data" not in values
+
+
+def test_seed_items_reads_non_utf8_test_files(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        "def parse(data: bytes) -> int:\n    return len(data)\n", encoding="utf-8"
+    )
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_latin.py").write_bytes(
+        b"# -*- coding: latin-1 -*-\n# caf\xe9\nfrom mod import parse\nparse('caf\xe9')\n"
+    )
+    (tests / "test_bom.py").write_bytes(
+        "\ufefffrom mod import parse\nparse('bom')\n".encode("utf-8")
+    )
+    items = seed_items(tmp_path, _candidate(tmp_path, "parse"))
+    values = [data for _, data in items]
+    assert "café".encode("utf-8") in values
+    assert b"bom" in values
+
+
+def test_write_seeds_rebuilds_directory_and_ignores_symlinks(sample_project: Path, tmp_path: Path):
+    from fuzzkit.analyze.candidates import assign_unique_names
+
+    candidates, _ = discover(sample_project)
+    chosen = assign_unique_names(candidates)
+    workspace = Workspace(sample_project)
+    write_seeds(workspace, chosen)
+    stale = workspace.target_seeds_dir("decode") / "stale.bin"
+    stale.write_bytes(b"stale")
+    write_seeds(workspace, chosen)
+    assert not stale.exists()
+
+    # A symlinked seed directory must not be followed or deleted through.
+    external = tmp_path / "external"
+    external.mkdir()
+    marker = external / "keep-me.txt"
+    marker.write_text("keep", encoding="utf-8")
+    import shutil
+
+    shutil.rmtree(workspace.target_seeds_dir("decode"))
+    workspace.target_seeds_dir("decode").symlink_to(external)
+    write_seeds(workspace, chosen)
+    assert not workspace.target_seeds_dir("decode").is_symlink()
+    assert workspace.target_seeds_dir("decode").is_dir()
+    assert marker.read_text(encoding="utf-8") == "keep"
+    assert not (workspace.target_seeds_dir("decode") / "keep-me.txt").exists()
+
+
+def test_write_seeds_rejects_unsafe_target_names(sample_project: Path):
+    import pytest
+
+    from fuzzkit.analyze.candidates import assign_unique_names
+    from fuzzkit.errors import FuzzkitError
+
+    candidates, _ = discover(sample_project)
+    chosen = assign_unique_names(candidates)
+    chosen[0].name = "../escape"
+    with pytest.raises(FuzzkitError, match="Unsafe target name"):
+        write_seeds(Workspace(sample_project), chosen)
+    # Nothing was written outside or inside the seeds directory.
+    assert not (sample_project / ".fuzzkit" / "seeds").exists()

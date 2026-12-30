@@ -13,7 +13,7 @@ from typing import Callable, Iterator
 from fuzzkit import __version__
 from fuzzkit.config import FuzzkitConfig, TargetConfig
 from fuzzkit.errors import FuzzkitError
-from fuzzkit.runner.stream import Backend, ExecResult, WorkerSpec
+from fuzzkit.runner.stream import Backend, ExecResult, OutputBuffer, WorkerSpec
 
 ATHERIS_VERSION = "3.0.0"
 
@@ -390,19 +390,21 @@ class DockerBackend(Backend):
         memory_bytes: int | None = None,
         kind: str = "run",
     ) -> ExecResult:
+        if self._closed:
+            raise FuzzkitError("Docker backend has been stopped")
         client = self._ensure_client()
         mem = memory_bytes or self.config.limits.memory_bytes
         started = time.monotonic()
         timed_out = threading.Event()
         container = None
-        lines: list[str] = []
+        output = OutputBuffer()
         try:
-            container = client.containers.run(
+            # Create and register first, then start inside the try: if start()
+            # fails the finally block still removes the created container.
+            container = client.containers.create(
                 self.image_tag,
                 command=command,
                 detach=True,
-                stdout=True,
-                stderr=True,
                 volumes=volumes,
                 working_dir="/work",
                 environment=self._base_env(),
@@ -416,24 +418,55 @@ class DockerBackend(Backend):
                 read_only=True,
                 tmpfs={"/tmp": "rw,nosuid,size=128m"},
                 user="10001:10001",
+                ulimits=[
+                    {
+                        "Name": "fsize",
+                        "Soft": 64 * 1024 * 1024,
+                        "Hard": 64 * 1024 * 1024,
+                    }
+                ],
+                log_config={
+                    "Type": "json-file",
+                    "Config": {"max-size": "10m", "max-file": "1"},
+                },
                 labels={"fuzzkit.version": __version__, "fuzzkit.kind": kind},
             )
             with self._lock:
+                if self._closed:
+                    raise FuzzkitError("Docker backend has been stopped")
                 self._containers.add(container)
-
-            def _kill() -> None:
-                timed_out.set()
+            container.start()
+            # stop() may have run between registering the container and the
+            # start() call above; in that case its kill could not stop the
+            # container yet, so stop it ourselves.
+            with self._lock:
+                stopped = self._closed
+            if stopped:
                 try:
                     container.kill()
                 except Exception:
                     pass
+                raise FuzzkitError("Docker backend has been stopped")
+
+            def _kill() -> None:
+                try:
+                    container.reload()
+                    if container.status != "running":
+                        return
+                except Exception:
+                    pass
+                try:
+                    container.kill()
+                except Exception:
+                    return
+                timed_out.set()
 
             timer = threading.Timer(wait_seconds, _kill)
             timer.daemon = True
             timer.start()
             try:
                 for line in _iter_container_lines(container):
-                    lines.append(line)
+                    line = output.append(line)
                     if on_line is not None:
                         on_line(line)
                 try:
@@ -441,11 +474,12 @@ class DockerBackend(Backend):
                     exit_code = int(status.get("StatusCode", 1))
                 except Exception:
                     exit_code = 137
+                    timed_out.set()
             finally:
                 timer.cancel()
             return ExecResult(
                 exit_code=137 if timed_out.is_set() else exit_code,
-                output="\n".join(lines),
+                output=output.text(),
                 timed_out=timed_out.is_set(),
                 duration=time.monotonic() - started,
             )
@@ -546,11 +580,14 @@ class DockerBackend(Backend):
         max_seconds: int = 300,
         artifacts_dir: Path | None = None,
     ) -> ExecResult:
-        cleanup = artifacts_dir is None
-        out_dir = self.make_work_dir("regress-out-") if cleanup else Path(artifacts_dir)
+        if artifacts_dir is not None:
+            out_dir = Path(artifacts_dir)
+            cleanup = False
+        else:
+            out_dir = self.make_work_dir("regress-out-")
+            cleanup = True
         out_dir.mkdir(parents=True, exist_ok=True)
         try:
-            os.chmod(out_dir, 0o777)
             os.chmod(out_dir, 0o777)
             volumes = {
                 **self._project_mount(),
@@ -580,7 +617,11 @@ class DockerBackend(Backend):
 
     # ---------------------------------------------------------------- cleanup
     def stop(self) -> None:
+        # Set _closed under the same lock used to register containers so a
+        # concurrent _run_container() either sees the closed flag or gets
+        # its container included in the kill list.
         with self._lock:
+            self._closed = True
             containers = list(self._containers)
         for container in containers:
             try:

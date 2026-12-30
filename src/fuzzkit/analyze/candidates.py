@@ -9,6 +9,7 @@ that we know how to feed from a ``FuzzedDataProvider``.
 from __future__ import annotations
 
 import ast
+import builtins
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -32,9 +33,11 @@ class TypeSpec:
     def describe(self) -> str:
         if self.kind == "list":
             return f"list[{self.args[0].describe()}]"
-        if self.kind == "set":
-            return f"set[{self.args[0].describe()}]"
+        if self.kind in {"set", "frozenset"}:
+            return f"{self.kind}[{self.args[0].describe()}]"
         if self.kind == "tuple":
+            if not self.args:
+                return "tuple[()]"
             return "tuple[" + ", ".join(a.describe() for a in self.args) + "]"
         if self.kind == "tuple_var":
             return f"tuple[{self.args[0].describe()}, ...]"
@@ -63,21 +66,21 @@ class TypeSpec:
             return True
         if self.kind == "tuple":
             return all(a.is_hashable() for a in self.args)
-        if self.kind == "tuple_var":
-            return self.args[0].is_hashable()
-        if self.kind == "optional":
+        if self.kind in {"tuple_var", "optional", "frozenset"}:
             return self.args[0].is_hashable()
         return False
 
     def tag(self) -> str:
         if not self.args:
             return self.kind
-        if self.kind in {"list", "set"}:
+        if self.kind in {"list", "set", "frozenset"}:
             return f"{self.kind}_of_{self.args[0].tag()}"
         if self.kind == "tuple_var":
             return f"tuple_var_of_{self.args[0].tag()}"
         if self.kind == "tuple":
-            return "tuple_of_" + "_and_".join(a.tag() for a in self.args)
+            # Include the arity so nested tuples cannot collide, e.g.
+            # tuple[tuple[int], str, bytes] vs tuple[tuple[int, str], bytes].
+            return f"tuple{len(self.args)}_of_" + "_and_".join(a.tag() for a in self.args)
         if self.kind == "dict":
             return f"dict_of_{self.args[0].tag()}_to_{self.args[1].tag()}"
         if self.kind == "optional":
@@ -100,7 +103,9 @@ _BUILTIN_CANON = {
     "tuple": "builtins.tuple",
 }
 
-_BYTES_NAMES = {"builtins.bytes", "builtins.bytearray", "builtins.memoryview"}
+_BYTES_NAMES = {"builtins.bytes"}
+_BYTEARRAY_NAMES = {"builtins.bytearray"}
+_MEMORYVIEW_NAMES = {"builtins.memoryview"}
 _STR_NAMES = {"builtins.str"}
 _INT_NAMES = {"builtins.int"}
 _FLOAT_NAMES = {"builtins.float"}
@@ -120,12 +125,14 @@ _LIST_NAMES = {
 }
 _SET_NAMES = {
     "builtins.set",
-    "builtins.frozenset",
     "typing.Set",
-    "typing.FrozenSet",
     "typing.AbstractSet",
     "collections.abc.Set",
     "collections.abc.MutableSet",
+}
+_FROZENSET_NAMES = {
+    "builtins.frozenset",
+    "typing.FrozenSet",
 }
 _DICT_NAMES = {
     "builtins.dict",
@@ -141,8 +148,8 @@ _NONE_NAMES = {"builtins.None", "types.NoneType", "typing.None"}
 
 _OPTIONAL_NAMES = {"typing.Optional"}
 _UNION_NAMES = {"typing.Union", "types.UnionType"}
-_ANNOTATED_NAMES = {"typing.Annotated"}
-_FINAL_NAMES = {"typing.Final"}
+_ANNOTATED_NAMES = {"typing.Annotated", "typing_extensions.Annotated"}
+_FINAL_NAMES = {"typing.Final", "typing_extensions.Final"}
 
 
 def _make_union(items: Iterable[TypeSpec]) -> TypeSpec | None:
@@ -177,6 +184,10 @@ def _from_canonical(
 ) -> TypeSpec | None:
     if name in _BYTES_NAMES:
         return TypeSpec("bytes")
+    if name in _BYTEARRAY_NAMES:
+        return TypeSpec("bytearray")
+    if name in _MEMORYVIEW_NAMES:
+        return TypeSpec("memoryview")
     if name in _STR_NAMES:
         return TypeSpec("str")
     if name in _INT_NAMES:
@@ -185,7 +196,10 @@ def _from_canonical(
         return TypeSpec("float")
     if name in _BOOL_NAMES:
         return TypeSpec("bool")
-    if name in _ANNOTATED_NAMES or name in _FINAL_NAMES:
+    if name in _ANNOTATED_NAMES:
+        # ``Annotated[T, metadata...]`` is handled in resolve_annotation.
+        return None
+    if name in _FINAL_NAMES:
         return args[0] if len(args) == 1 else None
     if name in _OPTIONAL_NAMES:
         if len(args) != 1:
@@ -206,13 +220,31 @@ def _from_canonical(
             return None
         return TypeSpec("dict", (key, value))
     if name in _LIST_NAMES:
-        elem = args[0] if len(args) == 1 else TypeSpec("str")
-        return TypeSpec("list", (elem,))
+        if not args:
+            return TypeSpec("list", (TypeSpec("str"),))
+        if len(args) != 1:
+            return None
+        return TypeSpec("list", (args[0],))
     if name in _SET_NAMES:
-        elem = args[0] if len(args) == 1 else TypeSpec("str")
+        if not args:
+            elem = TypeSpec("str")
+        elif len(args) == 1:
+            elem = args[0]
+        else:
+            return None
         if not elem.is_hashable():
             return None
         return TypeSpec("set", (elem,))
+    if name in _FROZENSET_NAMES:
+        if not args:
+            elem = TypeSpec("str")
+        elif len(args) == 1:
+            elem = args[0]
+        else:
+            return None
+        if not elem.is_hashable():
+            return None
+        return TypeSpec("frozenset", (elem,))
     if name in _TUPLE_NAMES:
         if not args:
             return TypeSpec("tuple_var", (TypeSpec("str"),))
@@ -237,7 +269,11 @@ def _is_none_node(node: ast.AST) -> bool:
 
 
 def resolve_annotation(
-    node: ast.AST | None, aliases: dict[str, str], depth: int = 0
+    node: ast.AST | None,
+    aliases: dict[str, str],
+    depth: int = 0,
+    type_aliases: dict[str, ast.expr] | None = None,
+    _seen: frozenset[str] = frozenset(),
 ) -> TypeSpec | None:
     """Turn an annotation AST node into a :class:`TypeSpec` (or ``None``)."""
     if node is None or depth > 6:
@@ -250,9 +286,15 @@ def resolve_annotation(
                 inner = ast.parse(node.value, mode="eval").body
             except SyntaxError:
                 return None
-            return resolve_annotation(inner, aliases, depth + 1)
+            return resolve_annotation(inner, aliases, depth + 1, type_aliases, _seen)
         return None
     if isinstance(node, (ast.Name, ast.Attribute)):
+        if isinstance(node, ast.Name) and type_aliases and node.id in type_aliases:
+            if node.id in _seen:
+                return None
+            return resolve_annotation(
+                type_aliases[node.id], aliases, depth + 1, type_aliases, _seen | {node.id}
+            )
         canon = _resolve_dotted(node, aliases)
         if canon is None:
             return None
@@ -260,24 +302,46 @@ def resolve_annotation(
             return TypeSpec("none")
         return _from_canonical(canon, (), aliases, depth)
     if isinstance(node, ast.Subscript):
+        if (
+            isinstance(node.value, ast.Name)
+            and type_aliases
+            and node.value.id in type_aliases
+        ):
+            # Parameterised alias, e.g. ``Table = dict; x: Table[str, int]``.
+            alias = node.value.id
+            if alias in _seen:
+                return None
+            substituted = ast.Subscript(value=type_aliases[alias], slice=node.slice)
+            return resolve_annotation(
+                substituted, aliases, depth + 1, type_aliases, _seen | {alias}
+            )
         canon = _resolve_dotted(node.value, aliases)
         if canon is None:
             return None
         slice_node = node.slice
         raw_args = list(slice_node.elts) if isinstance(slice_node, ast.Tuple) else [slice_node]
+        if canon in _ANNOTATED_NAMES:
+            # typing.Annotated[T, metadata, ...]: only the first argument is a
+            # type; metadata is arbitrary and must not be resolved.
+            if len(raw_args) < 2:
+                return None
+            return resolve_annotation(raw_args[0], aliases, depth + 1, type_aliases, _seen)
+        if canon in _TUPLE_NAMES and isinstance(slice_node, ast.Tuple) and not slice_node.elts:
+            # tuple[()] is the empty tuple type, not tuple[str, ...].
+            return TypeSpec("tuple", ())
         args: list[TypeSpec] = []
         for raw in raw_args:
             if isinstance(raw, ast.Constant) and raw.value is Ellipsis:
                 args.append(TypeSpec("ellipsis"))
                 continue
-            t = resolve_annotation(raw, aliases, depth + 1)
+            t = resolve_annotation(raw, aliases, depth + 1, type_aliases, _seen)
             if t is None:
                 return None
             args.append(t)
         return _from_canonical(canon, tuple(args), aliases, depth)
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-        left = resolve_annotation(node.left, aliases, depth + 1)
-        right = resolve_annotation(node.right, aliases, depth + 1)
+        left = resolve_annotation(node.left, aliases, depth + 1, type_aliases, _seen)
+        right = resolve_annotation(node.right, aliases, depth + 1, type_aliases, _seen)
         if left is None or right is None:
             return None
         return _make_union([left, right])
@@ -315,6 +379,9 @@ class Candidate:
     file_size: int = 0
     docstring: str | None = None
     is_async: bool = False
+    # True when a positional parameter was left at its default and later
+    # parameters must therefore be passed by keyword to avoid shifting slots.
+    needs_keywords: bool = False
 
     @property
     def entry(self) -> str:
@@ -404,6 +471,7 @@ ALLOWED_DECORATORS = {
     "functools.lru_cache",
     "functools.cache",
 }
+CACHED_DECORATORS = {"functools.lru_cache", "functools.cache"}
 DATACLASS_DECORATORS = {"dataclass", "dataclasses.dataclass"}
 
 NAME_HINTS = (
@@ -485,21 +553,27 @@ _DANGEROUS_ROOTS = {
     "requests",
     "httpx",
     "aiohttp",
-    "urllib",
     "urllib3",
     "subprocess",
     "sqlite3",
     "psycopg2",
+    "psycopg",
     "pymysql",
     "MySQLdb",
     "redis",
+    "pymongo",
     "boto3",
+    "botocore",
     "shutil",
-    "httplib",
+    "http.client",
+    "http.server",
     "ftplib",
     "smtplib",
     "telnetlib",
     "tempfile",
+    "paramiko",
+    "websocket",
+    "websockets",
 }
 _OS_DANGEROUS = {
     "system",
@@ -511,6 +585,20 @@ _OS_DANGEROUS = {
     "replace",
     "makedirs",
     "mkdir",
+    "open",
+    "fdopen",
+    "read",
+    "write",
+    "listdir",
+    "scandir",
+    "stat",
+    "lstat",
+    "access",
+    "chmod",
+    "chown",
+    "symlink",
+    "link",
+    "truncate",
     "fork",
     "execv",
     "spawnv",
@@ -558,8 +646,15 @@ def module_name_for(root: Path, path: Path) -> str | None:
     return ".".join(parts)
 
 
-def _collect_aliases(tree: ast.Module) -> dict[str, str]:
+def _collect_aliases(
+    tree: ast.Module, module: str | None = None, is_package: bool = False
+) -> dict[str, str]:
+    """Map local names to canonical dotted names, including relative imports."""
     aliases: dict[str, str] = {}
+    package_parts: list[str] = []
+    if module:
+        parts = module.split(".")
+        package_parts = parts if is_package else parts[:-1]
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -570,14 +665,45 @@ def _collect_aliases(tree: ast.Module) -> dict[str, str]:
                     top = alias.name.split(".")[0]
                     aliases.setdefault(top, top)
         elif isinstance(node, ast.ImportFrom):
-            if node.level or not node.module:
-                continue
+            if node.level:
+                if not module or node.level > len(package_parts):
+                    continue
+                base_parts = package_parts[: len(package_parts) - (node.level - 1)]
+                if node.module:
+                    base_parts = base_parts + node.module.split(".")
+                base = ".".join(base_parts)
+            else:
+                base = node.module or ""
             for alias in node.names:
                 if alias.name == "*":
                     continue
-                canonical = f"{node.module}.{alias.name}"
+                canonical = f"{base}.{alias.name}" if base else alias.name
                 aliases[alias.asname or alias.name] = canonical
     return aliases
+
+
+def _collect_type_aliases(tree: ast.Module, aliases: dict[str, str]) -> dict[str, ast.expr]:
+    """Collect module-level type aliases (``Payload = bytes``, ``type T = ...``)."""
+    result: dict[str, ast.expr] = {}
+    for stmt in tree.body:
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+        ):
+            result[stmt.targets[0].id] = stmt.value
+        elif (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.value is not None
+        ):
+            ann = _resolve_dotted(stmt.annotation, aliases)
+            if ann in {"typing.TypeAlias", "typing_extensions.TypeAlias"}:
+                result[stmt.target.id] = stmt.value
+        elif hasattr(ast, "TypeAlias") and isinstance(stmt, ast.TypeAlias):
+            if isinstance(stmt.name, ast.Name):
+                result[stmt.name.id] = stmt.value
+    return result
 
 
 def _collect_all(tree: ast.Module) -> set[str]:
@@ -614,6 +740,16 @@ def _decorator_name(node: ast.AST) -> str:
             parts.append(cur.id)
         return ".".join(reversed(parts))
     return "<unknown>"
+
+
+def _resolve_decorator(node: ast.AST, aliases: dict[str, str]) -> str:
+    """Canonical decorator name (``@ft.lru_cache`` -> ``functools.lru_cache``)."""
+    if isinstance(node, ast.Call):
+        node = node.func
+    resolved = _resolve_dotted(node, aliases) or _decorator_name(node)
+    if resolved.startswith("builtins."):
+        resolved = resolved[len("builtins.") :]
+    return resolved
 
 
 def _dotted(node: ast.AST) -> str | None:
@@ -679,8 +815,8 @@ def collect_test_references(root: Path) -> set[str]:
         if path.name == "conftest.py":
             continue
         try:
-            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
-        except (SyntaxError, OSError, ValueError):
+            tree = ast.parse(path.read_bytes(), filename=str(path))
+        except (SyntaxError, UnicodeDecodeError, OSError, ValueError):
             continue
         for node in ast.walk(tree):
             if isinstance(node, ast.Call):
@@ -704,28 +840,54 @@ def _own_nodes(body: list[ast.stmt]) -> Iterable[ast.AST]:
         stack.extend(reversed(children))
 
 
-def _find_io_access(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str | None:
-    aliases: dict[str, str] = {}
-    for sub in _own_nodes(node.body):
-        if isinstance(sub, ast.Call):
-            func = sub.func
-            if isinstance(func, ast.Name) and func.id in _DANGEROUS_BUILTINS:
-                return func.id
-            if isinstance(func, ast.Attribute):
-                dotted = _dotted(func)
-                if dotted:
-                    parts = dotted.split(".")
-                    root, attr = parts[0], parts[-1]
-                    if root in _DANGEROUS_ROOTS:
-                        return f"{root}.{attr}"
-                    if root == "os" and attr in _OS_DANGEROUS:
-                        return f"os.{attr}"
-                if func.attr in _DANGEROUS_ATTRS:
-                    return func.attr
-        elif isinstance(sub, ast.Await) and isinstance(sub.value, ast.Call):
-            dotted = _dotted(sub.value.func)
-            if dotted and dotted.split(".")[0] in _DANGEROUS_ROOTS:
-                return dotted
+def _is_self_receiver(node: ast.AST) -> bool:
+    """Whether *node* is ``self``/``cls`` or an attribute/subscript chain off it."""
+    while isinstance(node, (ast.Attribute, ast.Subscript)):
+        node = node.value
+    return isinstance(node, ast.Name) and node.id in {"self", "cls"}
+
+
+def _find_io_access(
+    node: ast.FunctionDef | ast.AsyncFunctionDef, aliases: dict[str, str]
+) -> str | None:
+    """Return a description of the first IO/network/DB call, if any.
+
+    Import aliases and relative imports are resolved through *aliases*, and
+    nested functions/lambdas are inspected as well: a helper defined inside a
+    candidate can still run arbitrary shell or network code when fuzzed.
+    """
+    for sub in ast.walk(node):
+        if not isinstance(sub, ast.Call):
+            continue
+        func = sub.func
+        resolved: str | None
+        if isinstance(func, ast.Name):
+            resolved = aliases.get(func.id, func.id)
+        elif isinstance(func, ast.Attribute):
+            resolved = _resolve_dotted(func, aliases)
+        else:
+            resolved = None
+        if resolved:
+            if resolved.startswith("builtins."):
+                resolved = resolved[len("builtins.") :]
+            if resolved in _DANGEROUS_BUILTINS:
+                return resolved
+            if resolved in {"io.open", "io.FileIO", "io.open_code"}:
+                return resolved
+            if resolved.startswith("urllib."):
+                attr = resolved.rsplit(".", 1)[-1]
+                if resolved.startswith("urllib.request") or attr in {"urlopen", "urlretrieve"}:
+                    return resolved
+            else:
+                for root in sorted(_DANGEROUS_ROOTS):
+                    if resolved == root or resolved.startswith(root + "."):
+                        return resolved
+                parts = resolved.split(".")
+                if parts[0] == "os" and len(parts) >= 2 and parts[1] in _OS_DANGEROUS:
+                    return f"os.{parts[1]}"
+        if isinstance(func, ast.Attribute) and func.attr in _DANGEROUS_ATTRS:
+            if not _is_self_receiver(func.value):
+                return func.attr
     return None
 
 
@@ -760,38 +922,135 @@ def _is_generator(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     return False
 
 
-def _class_is_instantiable(cls: ast.ClassDef, aliases: dict[str, str]) -> tuple[bool, str]:
-    """Can ``Cls()`` be called with no arguments (best effort, static)?"""
-    init: ast.FunctionDef | None = None
-    for item in cls.body:
-        if isinstance(item, ast.FunctionDef) and item.name == "__init__":
-            init = item
-            break
-    decorators = {_decorator_name(d) for d in cls.decorator_list}
-    is_dataclass = bool(decorators & DATACLASS_DECORATORS)
-    # dataclass fields without defaults make the generated __init__ require args
-    if is_dataclass or any(_decorator_name(d).endswith("dataclass") for d in cls.decorator_list):
-        required_fields = []
-        for item in cls.body:
-            if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
-                ann = _dotted(item.value) if item.value is not None else None
-                if item.value is None and ann not in {"typing.ClassVar"}:
-                    required_fields.append(item.target.id)
-        if required_fields:
-            return False, f"dataclass requires fields: {', '.join(required_fields)}"
-    if init is None:
-        if cls.bases and not is_dataclass:
-            return False, "class inherits __init__ from a base class"
-        return True, ""
-    a = init.args
+_SAFE_BASES = {
+    "object",
+    "typing.Generic",
+    "abc.ABC",
+}
+
+
+def _base_expr(node: ast.expr) -> ast.expr:
+    """Unwrap a generic base ``Base[T]`` to ``Base``."""
+    return node.value if isinstance(node, ast.Subscript) else node
+
+
+def _dataclass_generates_init(cls: ast.ClassDef, aliases: dict[str, str]) -> bool:
+    for dec in cls.decorator_list:
+        if _resolve_decorator(dec, aliases) not in DATACLASS_DECORATORS:
+            continue
+        if isinstance(dec, ast.Call):
+            for kw in dec.keywords:
+                if kw.arg == "init" and isinstance(kw.value, ast.Constant) and kw.value.value is False:
+                    return False
+        return True
+    return False
+
+
+def _dataclass_field_has_default(item: ast.AnnAssign, aliases: dict[str, str]) -> bool:
+    value = item.value
+    if value is None:
+        return False
+    if isinstance(value, ast.Call):
+        func = _resolve_dotted(value.func, aliases) or ""
+        if func == "dataclasses.field" or func == "field" or func.endswith(".field"):
+            for kw in value.keywords:
+                if kw.arg in {"default", "default_factory"}:
+                    return True
+                if kw.arg == "init" and isinstance(kw.value, ast.Constant) and kw.value.value is False:
+                    return True  # excluded from the generated __init__
+            return False
+    return True
+
+
+def _is_classvar(item: ast.AnnAssign, aliases: dict[str, str]) -> bool:
+    ann = item.annotation
+    base = _resolve_dotted(ann.value if isinstance(ann, ast.Subscript) else ann, aliases)
+    return base in {"typing.ClassVar", "typing_extensions.ClassVar"}
+
+
+def _required_init_args(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> list[str]:
+    a = fn.args
     positional = list(a.posonlyargs) + list(a.args)
     if positional:
-        positional = positional[1:]  # drop self
+        positional = positional[1:]  # drop self / cls
     defaults = [None] * (len(positional) - len(a.defaults)) + list(a.defaults)
     required = [p.arg for p, d in zip(positional, defaults) if d is None]
     required += [p.arg for p, d in zip(a.kwonlyargs, a.kw_defaults) if d is None]
-    if required:
-        return False, f"__init__ requires arguments: {', '.join(required)}"
+    return required
+
+
+def _class_is_instantiable(
+    cls: ast.ClassDef,
+    aliases: dict[str, str],
+    local_classes: dict[str, ast.ClassDef] | None = None,
+    _seen: frozenset[str] = frozenset(),
+) -> tuple[bool, str]:
+    """Can ``Cls()`` be called with no arguments (best effort, static)?"""
+    local_classes = local_classes or {}
+    is_dataclass = _dataclass_generates_init(cls, aliases)
+
+    init: ast.FunctionDef | None = None
+    new: ast.FunctionDef | None = None
+    for item in cls.body:
+        if isinstance(item, ast.FunctionDef):
+            if item.name == "__init__" and init is None:
+                init = item
+            elif item.name == "__new__" and new is None:
+                new = item
+
+    if is_dataclass and init is None:
+        required_fields = []
+        for item in cls.body:
+            if not (isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name)):
+                continue
+            if _is_classvar(item, aliases):
+                continue
+            if not _dataclass_field_has_default(item, aliases):
+                required_fields.append(item.target.id)
+        if required_fields:
+            return False, f"dataclass requires fields: {', '.join(required_fields)}"
+        # Inherited dataclass fields become part of the generated __init__.
+        for base in cls.bases:
+            base_name = _dotted(_base_expr(base)) or ""
+            base_cls = local_classes.get(base_name)
+            if base_cls is not None and _dataclass_generates_init(base_cls, aliases):
+                ok, why = _class_is_instantiable(
+                    base_cls, aliases, local_classes, _seen | {cls.name}
+                )
+                if not ok:
+                    return ok, why
+        return True, ""
+
+    if init is not None:
+        required = _required_init_args(init)
+        if required:
+            return False, f"__init__ requires arguments: {', '.join(required)}"
+        return True, ""
+    if new is not None:
+        required = _required_init_args(new)
+        if required:
+            return False, f"__new__ requires arguments: {', '.join(required)}"
+        return True, ""
+
+    # No own __init__/__new__: the class is constructible if every base is
+    # known to be constructible without arguments as well.
+    for base in cls.bases:
+        plain_base = _base_expr(base)
+        raw_name = _dotted(plain_base) or ""
+        resolved = _resolve_dotted(plain_base, aliases) or raw_name
+        if resolved in _SAFE_BASES:
+            continue
+        base_cls = local_classes.get(raw_name)
+        if base_cls is not None:
+            if base_cls.name in _seen or base_cls is cls:
+                return False, "class inherits __init__ from a base class"
+            ok, why = _class_is_instantiable(
+                base_cls, aliases, local_classes, _seen | {cls.name}
+            )
+            if ok:
+                continue
+            return False, f"class {cls.name} inherits an unusable base {base_cls.name} ({why})"
+        return False, "class inherits __init__ from a base class"
     return True, ""
 
 
@@ -808,6 +1067,8 @@ def _analyze_function(
     test_calls: set[str],
     expected_exceptions: list[str],
     file_size: int,
+    type_aliases: dict[str, ast.expr] | None = None,
+    local_classes: dict[str, ast.ClassDef] | None = None,
 ) -> tuple[Candidate | None, Excluded | None]:
     qualname = f"{class_name}.{node.name}" if class_name else node.name
 
@@ -821,19 +1082,23 @@ def _analyze_function(
     is_async = isinstance(node, ast.AsyncFunctionDef)
 
     mode = "function"
+    cached = False
     for dec in node.decorator_list:
         dname = _decorator_name(dec)
-        if class_node is not None and dname in {"staticmethod", "classmethod"}:
-            mode = dname
+        resolved_dec = _resolve_decorator(dec, aliases)
+        if class_node is not None and resolved_dec in {"staticmethod", "classmethod"}:
+            mode = resolved_dec
             continue
-        if dname in ALLOWED_DECORATORS:
+        if resolved_dec in ALLOWED_DECORATORS:
+            if resolved_dec in CACHED_DECORATORS:
+                cached = True
             continue
         return exclude(f"decorated with @{dname}")
     if class_node is not None and mode == "function":
         mode = "method"
 
     if class_node is not None and mode == "method":
-        ok, why = _class_is_instantiable(class_node, aliases)
+        ok, why = _class_is_instantiable(class_node, aliases, local_classes)
         if not ok:
             return exclude(f"class {class_name} is not trivially constructible ({why})")
 
@@ -841,7 +1106,7 @@ def _analyze_function(
     if args.vararg or args.kwarg:
         return exclude("uses *args/**kwargs")
     positional = list(args.posonlyargs) + list(args.args)
-    pos_kinds = ["positional"] * len(args.posonlyargs) + ["positional"] * len(args.args)
+    pos_kinds = ["posonly"] * len(args.posonlyargs) + ["positional"] * len(args.args)
     if class_node is not None and mode in {"method", "classmethod"} and positional:
         positional = positional[1:]
         pos_kinds = pos_kinds[1:]
@@ -849,35 +1114,49 @@ def _analyze_function(
 
     params: list[ParamInfo] = []
     unsupported: str | None = None
+    skipped_positional = False
     for arg, kind, default in zip(positional, pos_kinds, pos_defaults):
         has_default = default is not None
-        if arg.annotation is None:
-            if has_default:
-                continue  # leave optional unannotated parameter at its default
-            unsupported = f"unannotated parameter {arg.arg!r}"
+        spec = (
+            resolve_annotation(arg.annotation, aliases, type_aliases=type_aliases)
+            if arg.annotation is not None
+            else None
+        )
+        if spec is not None and spec.kind != "none":
+            params.append(ParamInfo(arg.arg, spec, kind, has_default, True))
+            continue
+        if not has_default:
+            if arg.annotation is None:
+                unsupported = f"unannotated parameter {arg.arg!r}"
+            else:
+                unsupported = f"unsupported type for parameter {arg.arg!r}"
             break
-        spec = resolve_annotation(arg.annotation, aliases)
-        if spec is None or spec.kind == "none":
-            if has_default:
-                continue
-            unsupported = f"unsupported type for parameter {arg.arg!r}"
+        if kind == "posonly":
+            # A skipped positional-only parameter cannot be bypassed with a keyword.
+            unsupported = (
+                f"positional-only parameter {arg.arg!r} with a default cannot be skipped"
+            )
             break
-        params.append(ParamInfo(arg.arg, spec, kind, has_default, True))
+        # Leave this positional-or-keyword parameter at its default.  The
+        # harness passes any later parameters by keyword so nothing shifts.
+        skipped_positional = True
     if unsupported is None:
         for arg, default in zip(args.kwonlyargs, args.kw_defaults):
             has_default = default is not None
-            if arg.annotation is None:
-                if has_default:
-                    continue
-                unsupported = f"unannotated parameter {arg.arg!r}"
+            spec = (
+                resolve_annotation(arg.annotation, aliases, type_aliases=type_aliases)
+                if arg.annotation is not None
+                else None
+            )
+            if spec is not None and spec.kind != "none":
+                params.append(ParamInfo(arg.arg, spec, "kwonly", has_default, True))
+                continue
+            if not has_default:
+                if arg.annotation is None:
+                    unsupported = f"unannotated parameter {arg.arg!r}"
+                else:
+                    unsupported = f"unsupported type for parameter {arg.arg!r}"
                 break
-            spec = resolve_annotation(arg.annotation, aliases)
-            if spec is None or spec.kind == "none":
-                if has_default:
-                    continue
-                unsupported = f"unsupported type for parameter {arg.arg!r}"
-                break
-            params.append(ParamInfo(arg.arg, spec, "kwonly", has_default, True))
     if unsupported:
         return exclude(unsupported)
 
@@ -889,8 +1168,10 @@ def _analyze_function(
         assert p.type is not None
         if p.type.depth() > MAX_CONTAINER_DEPTH:
             return exclude(f"parameter {p.name!r} is nested too deeply")
+    if cached and any(p.type is None or not p.type.is_hashable() for p in params):
+        return exclude("lru_cache requires hashable arguments")
 
-    io_hit = _find_io_access(node)
+    io_hit = _find_io_access(node, aliases)
     if io_hit:
         return exclude(f"uses io/network/db ({io_hit})")
 
@@ -952,6 +1233,7 @@ def _analyze_function(
         file_size=file_size,
         docstring=doc.splitlines()[0].strip() if doc else None,
         is_async=is_async,
+        needs_keywords=skipped_positional,
     )
     return candidate, None
 
@@ -959,12 +1241,12 @@ def _analyze_function(
 def _iter_top_level_defs(body: list[ast.stmt]) -> Iterable[ast.stmt]:
     for stmt in body:
         if isinstance(stmt, ast.If):
-            # skip ``if TYPE_CHECKING:`` blocks
-            test = _dotted(stmt.test)
-            if test and test.endswith("TYPE_CHECKING"):
-                continue
-            yield from _iter_top_level_defs(stmt.body)
-            yield from _iter_top_level_defs(stmt.orelse)
+            # Only descend into statically constant branches: platform- or
+            # version-gated definitions may not exist at import time.
+            if isinstance(stmt.test, ast.Constant):
+                branch = stmt.body if stmt.test.value else stmt.orelse
+                yield from _iter_top_level_defs(branch)
+            continue
         elif isinstance(stmt, ast.Try):
             yield from _iter_top_level_defs(stmt.body)
             yield from _iter_top_level_defs(stmt.orelse)
@@ -975,33 +1257,108 @@ def _iter_top_level_defs(body: list[ast.stmt]) -> Iterable[ast.stmt]:
             yield stmt
 
 
-def _exception_classes(tree: ast.Module, aliases: dict[str, str]) -> list[str]:
+@dataclass
+class _ParsedModule:
+    path: Path
+    module: str
+    tree: ast.Module
+    aliases: dict[str, str]
+    file_rel: str
+    file_size: int
+
+
+def _parse_modules(root: Path) -> list[_ParsedModule]:
+    modules: list[_ParsedModule] = []
+    for path in iter_python_files(root):
+        module = module_name_for(root, path)
+        if module is None:
+            continue
+        try:
+            # Passing bytes to ast.parse honours BOMs and PEP 263 cookies.
+            source_bytes = path.read_bytes()
+            tree = ast.parse(source_bytes, filename=str(path))
+        except (SyntaxError, UnicodeDecodeError, ValueError, OSError):
+            continue
+        aliases = _collect_aliases(
+            tree, module=module, is_package=path.name == "__init__.py"
+        )
+        modules.append(
+            _ParsedModule(
+                path=path,
+                module=module,
+                tree=tree,
+                aliases=aliases,
+                file_rel=path.relative_to(root).as_posix(),
+                file_size=len(source_bytes),
+            )
+        )
+    return modules
+
+
+def _build_exception_index(modules: list[_ParsedModule]):
+    """Index project classes and return ``(class_keys, is_exception)``."""
+    # qname -> [(resolved base dotted name, defining module), ...]
+    raw_bases: dict[str, list[tuple[str, str]]] = {}
+    for pm in modules:
+        for stmt in pm.tree.body:
+            if not isinstance(stmt, ast.ClassDef):
+                continue
+            bases: list[tuple[str, str]] = []
+            for base in stmt.bases:
+                resolved = _resolve_dotted(base, pm.aliases)
+                if resolved:
+                    bases.append((resolved, pm.module))
+            raw_bases[f"{pm.module}.{stmt.name}"] = bases
+    cache: dict[str, bool] = {}
+
+    def is_exception(qname: str, seen: frozenset[str] = frozenset()) -> bool:
+        if qname in cache:
+            return cache[qname]
+        if qname not in raw_bases:
+            last = qname.rsplit(".", 1)[-1]
+            obj = getattr(builtins, last, None)
+            return isinstance(obj, type) and issubclass(obj, BaseException)
+        if qname in seen:
+            return False
+        result = False
+        for resolved, module in raw_bases[qname]:
+            base = resolved
+            if "." not in base:
+                local = f"{module}.{base}"
+                if local in raw_bases:
+                    base = local
+            if is_exception(base, seen | {qname}):
+                result = True
+                break
+        if not seen:
+            cache[qname] = result
+        return result
+
+    return set(raw_bases), is_exception
+
+
+def _exception_classes(
+    pm: _ParsedModule, class_keys: set[str], is_exception
+) -> list[str]:
     names: list[str] = []
-    for stmt in tree.body:
-        if not isinstance(stmt, ast.ClassDef):
+    for stmt in pm.tree.body:
+        if isinstance(stmt, ast.ClassDef) and not stmt.name.startswith("_"):
+            if is_exception(f"{pm.module}.{stmt.name}"):
+                names.append(stmt.name)
+    # Exception classes imported via ``from ... import Name`` are re-exported
+    # by this module; the harness can import the local binding from here too.
+    for stmt in pm.tree.body:
+        if not isinstance(stmt, ast.ImportFrom):
             continue
-        if stmt.name.startswith("_"):
-            continue
-        looks_like_error = stmt.name.endswith(("Error", "Exception"))
-        for base in stmt.bases:
-            base_name = _dotted(base) or ""
-            resolved = aliases.get(base_name, base_name)
-            last = resolved.rsplit(".", 1)[-1]
-            if last in {
-                "Exception",
-                "BaseException",
-                "ValueError",
-                "TypeError",
-                "KeyError",
-                "LookupError",
-                "RuntimeError",
-                "OSError",
-                "ArithmeticError",
-                "AssertionError",
-            } or last.endswith(("Error", "Exception")):
-                looks_like_error = True
-        if looks_like_error and stmt.bases:
-            names.append(stmt.name)
+        for alias in stmt.names:
+            if alias.name == "*":
+                continue
+            local_name = alias.asname or alias.name
+            if local_name.startswith("_") or local_name in names:
+                continue
+            canonical = pm.aliases.get(local_name)
+            if canonical and canonical in class_keys and is_exception(canonical):
+                names.append(local_name)
     return names
 
 
@@ -1015,65 +1372,68 @@ def discover(
     root = Path(root).resolve()
     entrypoints = _collect_entrypoints(root)
     test_calls = collect_test_references(root)
+    modules = _parse_modules(root)
+    class_keys, is_exception = _build_exception_index(modules)
     candidates: list[Candidate] = []
     excluded: list[Excluded] = []
+    seen_keys: set[tuple[str, str]] = set()
 
-    for path in iter_python_files(root):
-        module = module_name_for(root, path)
-        if module is None:
-            continue
-        try:
-            source = path.read_text(encoding="utf-8")
-            tree = ast.parse(source, filename=str(path))
-        except (SyntaxError, UnicodeDecodeError, ValueError, OSError):
-            continue
-        aliases = _collect_aliases(tree)
-        all_names = _collect_all(tree)
-        exceptions = _exception_classes(tree, aliases)
-        file_rel = path.relative_to(root).as_posix()
-        file_size = len(source.encode("utf-8", errors="replace"))
+    for pm in modules:
+        all_names = _collect_all(pm.tree)
+        exceptions = _exception_classes(pm, class_keys, is_exception)
+        type_aliases = _collect_type_aliases(pm.tree, pm.aliases)
+        local_classes = {
+            stmt.name: stmt
+            for stmt in pm.tree.body
+            if isinstance(stmt, ast.ClassDef)
+        }
 
-        for stmt in _iter_top_level_defs(tree.body):
+        def consider(
+            node: ast.FunctionDef | ast.AsyncFunctionDef,
+            *,
+            class_name: str | None,
+            class_node: ast.ClassDef | None,
+            pm=pm,
+            all_names=all_names,
+            exceptions=exceptions,
+            type_aliases=type_aliases,
+            local_classes=local_classes,
+        ) -> None:
+            qualname = f"{class_name}.{node.name}" if class_name else node.name
+            key = (pm.module, qualname)
+            if key in seen_keys:
+                return
+            cand, exc = _analyze_function(
+                node,
+                module=pm.module,
+                file_rel=pm.file_rel,
+                class_name=class_name,
+                class_node=class_node,
+                aliases=pm.aliases,
+                all_names=all_names,
+                entrypoints=entrypoints,
+                test_calls=test_calls,
+                expected_exceptions=exceptions,
+                file_size=pm.file_size,
+                type_aliases=type_aliases,
+                local_classes=local_classes,
+            )
+            if cand:
+                seen_keys.add(key)
+                candidates.append(cand)
+            elif exc and include_excluded:
+                seen_keys.add(key)
+                excluded.append(exc)
+
+        for stmt in _iter_top_level_defs(pm.tree.body):
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                cand, exc = _analyze_function(
-                    stmt,
-                    module=module,
-                    file_rel=file_rel,
-                    class_name=None,
-                    class_node=None,
-                    aliases=aliases,
-                    all_names=all_names,
-                    entrypoints=entrypoints,
-                    test_calls=test_calls,
-                    expected_exceptions=exceptions,
-                    file_size=file_size,
-                )
-                if cand:
-                    candidates.append(cand)
-                elif exc and include_excluded:
-                    excluded.append(exc)
+                consider(stmt, class_name=None, class_node=None)
             elif isinstance(stmt, ast.ClassDef):
                 if stmt.name.startswith("_"):
                     continue
                 for item in stmt.body:
                     if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name != "__init__":
-                        cand, exc = _analyze_function(
-                            item,
-                            module=module,
-                            file_rel=file_rel,
-                            class_name=stmt.name,
-                            class_node=stmt,
-                            aliases=aliases,
-                            all_names=all_names,
-                            entrypoints=entrypoints,
-                            test_calls=test_calls,
-                            expected_exceptions=exceptions,
-                            file_size=file_size,
-                        )
-                        if cand:
-                            candidates.append(cand)
-                        elif exc and include_excluded:
-                            excluded.append(exc)
+                        consider(item, class_name=stmt.name, class_node=stmt)
 
     candidates.sort(key=lambda c: (-c.score, c.module, c.qualname))
     excluded.sort(key=lambda e: (e.module, e.qualname))
@@ -1090,14 +1450,14 @@ def assign_unique_names(candidates: list[Candidate], limit: int | None = None) -
         if cand.class_name:
             base = f"{cand.class_name}-{cand.name}".replace("_", "-")
         name = base
-        if name in used:
+        if name.casefold() in used:
             prefix = cand.module.rsplit(".", 1)[-1]
             name = f"{prefix}-{base}"
         counter = 2
-        while name in used:
+        while name.casefold() in used:
             name = f"{base}-{counter}"
             counter += 1
-        used.add(name)
+        used.add(name.casefold())
         cand.name = name
         result.append(cand)
     return result

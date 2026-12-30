@@ -1,13 +1,15 @@
 from pathlib import Path
 
-import pytest
+from fakes import (
+    FakeBackend,
+    crashing_repro_handler,
+    python_crash_output,
+    write_fake_project,
+)
 
-from fakes import FakeBackend, crashing_repro_handler, python_crash_output, write_fake_project
-from fuzzkit.config import FuzzkitConfig
 from fuzzkit.paths import Workspace
 from fuzzkit.runner.stream import ExecResult
 from fuzzkit.triage.dedupe import CrashIndex, CrashRecord, crash_id_for
-from fuzzkit.triage.normalize import normalize_output
 from fuzzkit.triage.triage import (
     ARTIFACT_KINDS,
     RawCrash,
@@ -95,6 +97,8 @@ def test_dedupes_identical_artifacts_across_workers(tmp_path: Path):
 
     crash_dir = run_dir / f"crash-{crash.id}"
     assert (crash_dir / "input").read_bytes() == payload
+    # Canonical cacheable copy of the input for CI/`repro` after cache restore.
+    assert (workspace.crashes_dir / crash.id / "input").read_bytes() == payload
     meta = read_json(crash_dir / "meta.json")
     assert meta["id"] == crash.id
     assert meta["run_id"] == run_id
@@ -350,7 +354,7 @@ def test_distinct_crashes_and_fixed_crash_regresses(tmp_path: Path):
 
 
 def test_reproduce_raw_normalizes_and_reports_meta(tmp_path: Path):
-    workspace, config, backend, run_id, run_dir = _setup(tmp_path)
+    workspace, config, backend, _run_id, _run_dir = _setup(tmp_path)
     backend.repro_handler = crashing_repro_handler(tmp_path)
     normalized, reproduced, meta = reproduce_raw(
         workspace=workspace,
@@ -369,6 +373,156 @@ def test_reproduce_raw_normalizes_and_reports_meta(tmp_path: Path):
     assert meta["timed_out"] is False
     assert "ValueError: boom" in meta["output_tail"]
     assert backend.repro_calls == [b"x\xffy"]
+
+
+def test_minimization_error_keeps_reproduced_crash(tmp_path: Path):
+    workspace, config, backend, run_id, run_dir = _setup(tmp_path)
+    calls = []
+
+    def handler(target, data: bytes) -> ExecResult:
+        calls.append(data)
+        if len(calls) == 1:
+            return ExecResult(
+                exit_code=77,
+                output=python_crash_output(
+                    "src/mylib/codec.py", line=10, function="decode", project_root=tmp_path
+                ),
+                duration=0.01,
+            )
+        raise RuntimeError("engine died mid-minimization")
+
+    backend.repro_handler = handler
+    raw = [RawCrash("decode", "crash", b"abcdef\xffgh", worker_id=0, raw_name="crash-x")]
+    outcome = triage_raw_crashes(
+        workspace=workspace,
+        config=config,
+        run_id=run_id,
+        run_dir=run_dir,
+        raw_crashes=raw,
+        backend=backend,
+        minimize=True,
+    )
+
+    assert len(outcome.crashes) == 1
+    crash = outcome.crashes[0]
+    assert crash.minimized is False
+    assert crash.minimization_attempts == 0
+    assert crash.input_size == len(b"abcdef\xffgh")
+    assert (run_dir / f"crash-{crash.id}" / "input").read_bytes() == b"abcdef\xffgh"
+    assert (workspace.crashes_dir / crash.id / "input").read_bytes() == b"abcdef\xffgh"
+    assert backend.repro_calls[0] == b"abcdef\xffgh"
+
+
+def test_minimization_refreshes_metadata_from_final_confirming_replay(tmp_path: Path):
+    workspace, config, backend, run_id, run_dir = _setup(tmp_path)
+    outputs = []
+
+    def handler(target, data: bytes) -> ExecResult:
+        outputs.append(data)
+        variant = "initial" if len(outputs) == 1 else "final"
+        output = python_crash_output(
+            "src/mylib/codec.py",
+            line=10,
+            function="decode",
+            message=f"boom {variant}",
+            project_root=tmp_path,
+        )
+        return ExecResult(exit_code=77, output=output, duration=0.01 * len(outputs))
+
+    backend.repro_handler = handler
+    raw = [RawCrash("decode", "crash", b"xxxx\xffyyyy", worker_id=0, raw_name="crash-x")]
+    outcome = triage_raw_crashes(
+        workspace=workspace,
+        config=config,
+        run_id=run_id,
+        run_dir=run_dir,
+        raw_crashes=raw,
+        backend=backend,
+        minimize=True,
+        max_attempts=200,
+        max_seconds=5.0,
+    )
+
+    assert len(outcome.crashes) == 1
+    crash = outcome.crashes[0]
+    assert crash.minimized is True
+    assert crash.input_size == 1
+    assert crash.message == "boom final"
+    assert crash.summary == "ValueError: boom final"
+    assert crash.repro["duration_seconds"] == round(0.01 * len(outputs), 3)
+    assert "ValueError: boom final" in crash.repro["output_tail"]
+    stored = read_json(run_dir / f"crash-{crash.id}" / "meta.json")
+    assert stored["message"] == "boom final"
+
+
+def test_duplicate_replacement_refreshes_crash_fields(tmp_path: Path):
+    from fuzzkit.triage.normalize import NormalizedCrash, StackFrame
+    from fuzzkit.triage.triage import _apply_repro_details
+
+    _workspace, _config, backend, run_id, _ = _setup(tmp_path)
+    previous = CrashRecord(
+        id="aaaa1111",
+        target="decode",
+        kind="exception",
+        signature="exception:ValueError @ src/mylib/codec.py:decode:10",
+        exception_type="ValueError",
+        message="first message",
+        summary="ValueError: first message",
+        input_sha256="0" * 64,
+        input_size=100,
+        original_input_size=100,
+        minimized=False,
+        minimization_attempts=7,
+        frames=[],
+        stack="old stack",
+        entry="old.entry",
+        harness="old-harness",
+        backend="old-backend",
+        image="old-image",
+        run_id=run_id,
+        repro={"exit_code": 1, "timed_out": False, "duration_seconds": 9.9},
+    )
+    normalized = NormalizedCrash(
+        kind="exception",
+        exception_type="ValueError",
+        message="second message",
+        frames=[StackFrame("src/mylib/codec.py", 10, "decode", is_user=True)],
+        signature=previous.signature,
+        stack="new stack",
+        summary="ValueError: second message",
+    )
+    data = b"small"
+    _apply_repro_details(
+        previous,
+        normalized=normalized,
+        repro_meta={
+            "backend": backend.name,
+            "image": backend.image_ref,
+            "exit_code": 77,
+            "timed_out": False,
+            "duration_seconds": 0.02,
+            "output_tail": "ValueError: second message",
+        },
+        data=data,
+        minimized=False,
+        attempts=0,
+        original_input_size=len(data),
+        reproduced_at="2030-01-01T00:00:00Z",
+    )
+    assert previous.message == "second message"
+    assert previous.summary == "ValueError: second message"
+    assert previous.stack == "new stack"
+    assert previous.input_sha256 == sha256_hex(data)
+    assert previous.input_size == len(data)
+    assert previous.original_input_size == len(data)
+    assert previous.minimization_attempts == 0
+    assert previous.frames == [
+        {"file": "src/mylib/codec.py", "line": 10, "function": "decode", "is_user": True, "is_harness": False}
+    ]
+    assert previous.repro["exit_code"] == 77
+    assert previous.repro["duration_seconds"] == 0.02
+    assert previous.repro["minimized"] is False
+    assert previous.repro["reproduced_at"] == "2030-01-01T00:00:00Z"
 
 
 def test_reproduce_raw_timeout_is_reproduced_without_exit_code(tmp_path: Path):

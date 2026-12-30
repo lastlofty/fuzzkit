@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import ast
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
 from fuzzkit.analyze.candidates import SKIP_DIRS, Candidate
+from fuzzkit.errors import FuzzkitError
 from fuzzkit.paths import Workspace
 from fuzzkit.util import safe_name, sha256_hex
 
@@ -45,12 +47,16 @@ class _Literal:
 
 def _iter_fixture_files(root: Path) -> list[Path]:
     files: list[Path] = []
+    root = root.resolve()
     for path in sorted(root.rglob("*")):
-        if not path.is_file():
+        # Never follow symlinks: a fixture link could copy host files that
+        # live outside the project into the committed seed corpus.
+        if path.is_symlink() or not path.is_file():
             continue
         try:
-            rel = path.relative_to(root)
-        except ValueError:
+            resolved = path.resolve()
+            rel = resolved.relative_to(root)
+        except (ValueError, OSError):
             continue
         if len(rel.parts) > 6:
             continue
@@ -72,6 +78,7 @@ def _iter_fixture_files(root: Path) -> list[Path]:
 
 def _load_fixtures(root: Path) -> list[_Fixture]:
     fixtures: list[_Fixture] = []
+    root = root.resolve()
     for path in _iter_fixture_files(root):
         try:
             data = path.read_bytes()
@@ -124,8 +131,8 @@ def _collect_literals(root: Path, function_name: str) -> list[_Literal]:
     seen: set[str] = {sha256_hex(b"")}
     for path in _iter_test_files(root):
         try:
-            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
-        except (SyntaxError, OSError, ValueError):
+            tree = ast.parse(path.read_bytes(), filename=str(path))
+        except (SyntaxError, UnicodeDecodeError, OSError, ValueError):
             continue
         try:
             rel = path.relative_to(root).as_posix()
@@ -177,6 +184,7 @@ def _relevance(candidate: Candidate, fixture: _Fixture) -> int:
 
 def seed_items(root: Path, candidate: Candidate) -> list[tuple[str, bytes]]:
     """Return ``(file_name, content)`` seed pairs for one target."""
+    root = Path(root).resolve()
     items: list[tuple[str, bytes]] = []
     seen: set[str] = set()
 
@@ -208,8 +216,23 @@ def seed_items(root: Path, candidate: Candidate) -> list[tuple[str, bytes]]:
     return items
 
 
+def clear_seeds(workspace: Workspace) -> None:
+    """Remove the generated seed directory (never following a symlink)."""
+    seeds_dir = workspace.seeds_dir
+    if seeds_dir.is_symlink():
+        seeds_dir.unlink()
+    elif seeds_dir.exists():
+        shutil.rmtree(seeds_dir)
+
+
 def write_seeds(workspace: Workspace, candidates: list[Candidate]) -> dict[str, list[str]]:
     """Write seed files for each candidate and return relative paths per target."""
+    for candidate in candidates:
+        if not candidate.name or candidate.name != safe_name(candidate.name):
+            raise FuzzkitError(f"Unsafe target name for seeds: {candidate.name!r}")
+    # Rebuild from scratch so seeds from a previous configuration (including
+    # targets that no longer exist) do not linger after ``init --force``.
+    clear_seeds(workspace)
     result: dict[str, list[str]] = {}
     for candidate in candidates:
         target_dir = workspace.target_seeds_dir(candidate.name)

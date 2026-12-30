@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from fuzzkit.util import human_duration
-
 _BLOCKS = "▁▂▃▄▅▆▇█"
 
 
@@ -34,7 +32,7 @@ def _sparkline(points: list[dict], key: str, width: int = 60) -> str:
         return _BLOCKS[3] * len(values)
     out = []
     for v in values:
-        idx = int(round((v - lo) / (hi - lo) * (len(_BLOCKS) - 1)))
+        idx = round((v - lo) / (hi - lo) * (len(_BLOCKS) - 1))
         out.append(_BLOCKS[max(0, min(len(_BLOCKS) - 1, idx))])
     return "".join(out)
 

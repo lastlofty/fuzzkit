@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -50,9 +51,9 @@ def parse_duration(value: int | float | str, *, field: str = "time") -> int:
     if isinstance(value, bool):
         raise FuzzkitError(f"Invalid {field}: {value!r}")
     if isinstance(value, (int, float)):
-        if value <= 0:
+        if not math.isfinite(value) or value <= 0:
             raise FuzzkitError(f"{field} must be positive, got {value!r}")
-        return int(value)
+        return max(1, int(value))
     if not isinstance(value, str):
         raise FuzzkitError(f"Invalid {field}: {value!r}")
     text = value.strip().lower()

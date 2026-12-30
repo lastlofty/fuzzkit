@@ -77,11 +77,11 @@ def test_containers_generate_helpers(tmp_path: Path):
     assert "def _consume_dict_of_str_to_int(fdp):" in source
     assert "def _consume_optional_of_bytes(fdp):" in source
     assert "def _consume_list_of_int(fdp):" in source
-    assert "def _consume_tuple_of_bytes_and_str(fdp):" in source
+    assert "def _consume_tuple2_of_bytes_and_str(fdp):" in source
     assert "arg0 = _consume_dict_of_str_to_int(fdp)" in source
     assert "arg1 = _consume_optional_of_bytes(fdp)" in source
     assert "arg2 = _consume_list_of_int(fdp)" in source
-    assert "arg3 = _consume_tuple_of_bytes_and_str(fdp)" in source
+    assert "arg3 = _consume_tuple2_of_bytes_and_str(fdp)" in source
     assert "EXPECTED_EXCEPTIONS" not in source
 
     source_rest = generate_harness(candidates["parse_rest"])
@@ -280,3 +280,69 @@ def test_harness_accepts_hand_built_candidate():
     assert "from pkg.mod import parse" in source
     assert "parse(arg0)" in source
     compile(source, "harness.py", "exec")
+
+
+def test_skipped_positional_uses_keyword_arguments(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        textwrap.dedent(
+            '''\
+            def parse_kw(data: bytes, mode: object = None, verbose: bool = False) -> int:
+                return len(data) + int(verbose)
+
+            def parse_mixed(
+                data: bytes, /, extra: bytes, mode: object = None, flag: bool = False
+            ) -> int:
+                return len(data) + len(extra) + int(flag)
+            '''
+        ),
+        encoding="utf-8",
+    )
+    candidates = _by_name(tmp_path)
+    source = generate_harness(candidates["parse_kw"])
+    compile(source, "harness.py", "exec")
+    assert "arg0 = fdp.ConsumeBytes(" in source
+    assert "parse_kw(data=arg0, verbose=arg1)" in source
+
+    source = generate_harness(candidates["parse_mixed"])
+    compile(source, "harness.py", "exec")
+    assert "parse_mixed(arg0, extra=arg1, flag=arg2)" in source
+
+
+def test_bytearray_memoryview_frozenset_and_empty_tuple(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        textwrap.dedent(
+            '''\
+            def parse_views(
+                data: bytearray, view: memoryview, tags: frozenset[str]
+            ) -> int:
+                return len(data) + len(view) + len(tags)
+
+            def parse_one(data: memoryview) -> int:
+                return len(data)
+
+            def parse_tuple(empty: tuple[()], extra: str, flag: bool = False) -> int:
+                return len(empty) + len(extra) + int(flag)
+            '''
+        ),
+        encoding="utf-8",
+    )
+    candidates = _by_name(tmp_path)
+    source = generate_harness(candidates["parse_views"])
+    compile(source, "harness.py", "exec")
+    assert "def _consume_frozenset_of_str(fdp):" in source
+    assert "return frozenset({" in source
+    assert "arg0 = bytearray(fdp.ConsumeBytes(" in source
+    assert "arg1 = memoryview(fdp.ConsumeBytes(" in source
+    assert "arg2 = _consume_frozenset_of_str(fdp)" in source
+    assert "parse_views(arg0, arg1, arg2)" in source
+
+    source = generate_harness(candidates["parse_one"])
+    compile(source, "harness.py", "exec")
+    assert "arg0 = memoryview(data)" in source
+    assert "parse_one(arg0)" in source
+
+    source = generate_harness(candidates["parse_tuple"])
+    compile(source, "harness.py", "exec")
+    assert "def _consume_tuple(fdp):" in source
+    assert "return ()" in source
+    assert "arg0 = _consume_tuple(fdp)" in source
