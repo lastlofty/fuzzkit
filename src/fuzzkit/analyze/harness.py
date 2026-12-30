@@ -4,17 +4,51 @@ from __future__ import annotations
 
 from collections import OrderedDict
 
-from fuzzkit.analyze.candidates import Candidate, TypeSpec
+from fuzzkit.analyze.candidates import Candidate, ParamInfo, TypeSpec
 
 CONTAINER_ITEMS = 8
 INNER_LEAF_BYTES = 32
 TOP_LEVEL_LEAF_BYTES = 64
+NONNEG_INT_MAX = 16
+
+# Parameter names that usually carry a non-negative length/index/version. The
+# generated harness feeds these a small non-negative range instead of signed
+# bytes to avoid out-of-domain false positives (e.g. negative start_pos).
+_NONNEG_NAME_HINTS = (
+    "len",
+    "size",
+    "count",
+    "num",
+    "index",
+    "idx",
+    "limit",
+    "maximum",
+    "minimum",
+    "max",
+    "min",
+    "offset",
+    "start",
+    "pos",
+    "version",
+    "major",
+    "minor",
+    "micro",
+    "depth",
+    "level",
+    "width",
+    "height",
+    "capacity",
+    "port",
+    "amount",
+    "step",
+)
 
 # Import target symbols and runtime modules under private names so a target
 # called ``main``, ``sys``, ``atheris``, ``asyncio``, ``TestOneInput`` or
 # ``EXPECTED_EXCEPTIONS`` cannot shadow the harness's own bindings.
 _TARGET = "_fuzzkit_target"
 _ATHERIS = "_fuzzkit_atheris"
+_ABC = "_fuzzkit_abc"
 _SYS = "_fuzzkit_sys"
 _ASYNCIO = "_fuzzkit_asyncio"
 _EXPECTED = "_FuzzkitExpectedExceptions"
@@ -26,7 +60,22 @@ def _escape_docstring(text: str) -> str:
 
 
 def _uses_int(spec: TypeSpec) -> bool:
-    return spec.kind == "int" or any(_uses_int(arg) for arg in spec.args)
+    return spec.kind in {"int", "uint"} or any(_uses_int(arg) for arg in spec.args)
+
+
+def _as_nonneg(spec: TypeSpec) -> TypeSpec:
+    if spec.kind == "int":
+        return TypeSpec("uint")
+    if spec.args:
+        return TypeSpec(spec.kind, tuple(_as_nonneg(arg) for arg in spec.args))
+    return spec
+
+
+def _param_nonneg(param: ParamInfo) -> bool:
+    if param.default_nonneg is not None:
+        return param.default_nonneg
+    name = param.name.lower()
+    return any(hint in name for hint in _NONNEG_NAME_HINTS)
 
 
 class _Helpers:
@@ -54,6 +103,8 @@ class _Helpers:
             # ints small avoids spending the whole budget in loops driven by
             # huge length/index/limit arguments.
             return "fdp.ConsumeInt(1)"
+        if kind == "uint":
+            return f"fdp.ConsumeIntInRange(0, {NONNEG_INT_MAX})"
         if kind == "float":
             return "fdp.ConsumeFloat()"
         if kind == "bool":
@@ -129,10 +180,22 @@ class _Helpers:
                 f"    return None\n"
             )
             return self._register(name, code)
+        if kind == "union":
+            # Choose a branch uniformly with one bounded integer. Evaluate the
+            # branches lazily so only the selected branch consumes input.
+            branches = [self.expr(arg) for arg in spec.args]
+            body = [f"    choice = fdp.ConsumeIntInRange(0, {len(branches) - 1})"]
+            for index, branch in enumerate(branches):
+                keyword = "if" if index == 0 else "elif"
+                body.append(f"    {keyword} choice == {index}:")
+                body.append(f"        return {branch}")
+            body.append("    raise AssertionError('unreachable')")
+            code = f"def {name}(fdp):\n" + "\n".join(body) + "\n"
+            return self._register(name, code)
         raise ValueError(f"Unsupported type kind: {kind}")
 
     def render(self) -> str:
-        return "\n\n".join(self._code.values())
+        return "\n\n\n".join(self._code.values())
 
 
 def generate_harness(candidate: Candidate, *, header_note: str | None = None) -> str:
@@ -146,6 +209,7 @@ def generate_harness(candidate: Candidate, *, header_note: str | None = None) ->
     for index, param in enumerate(fuzzed):
         assert param.type is not None
         var = f"arg{index}"
+        expr_spec = _as_nonneg(param.type) if _param_nonneg(param) else param.type
         if single and param.type.kind == "bytes":
             expression = "data"
         elif single and param.type.kind == "bytearray":
@@ -155,7 +219,7 @@ def generate_harness(candidate: Candidate, *, header_note: str | None = None) ->
         elif single and param.type.kind == "str":
             expression = f"fdp.ConsumeUnicodeNoSurrogates(fdp.remaining_bytes())"
         else:
-            expression = helpers.expr(param.type)
+            expression = helpers.expr(expr_spec)
         param_lines.append(f"    {var} = {expression}")
         if param.kind == "posonly":
             call_args.append(var)
@@ -179,13 +243,30 @@ def generate_harness(candidate: Candidate, *, header_note: str | None = None) ->
         candidate.function_name if candidate.mode == "function" else candidate.class_name
     )
     assert harness_symbol
-    import_parts = [f"{harness_symbol} as {_TARGET}"]
+    imports_by_module: dict[str, list[str]] = {
+        candidate.module: [f"{harness_symbol} as {_TARGET}"]
+    }
     exception_aliases: list[str] = []
     for index, exc_name in enumerate(dict.fromkeys(candidate.expected_exceptions)):
+        if exc_name.startswith("builtins."):
+            # Built-ins are already available in the harness namespace.
+            exception_aliases.append(exc_name.split(".", 1)[1])
+            continue
         alias = f"_FuzzkitExpected{index}"
         exception_aliases.append(alias)
-        import_parts.append(f"{exc_name} as {alias}")
-    import_line = f"from {candidate.module} import {', '.join(import_parts)}"
+        if ":" in exc_name:
+            exc_module, exc_local = exc_name.split(":", 1)
+        else:
+            exc_module, exc_local = candidate.module, exc_name
+        imports_by_module.setdefault(exc_module, []).append(f"{exc_local} as {alias}")
+    import_lines: list[str] = []
+    for module_name, parts in imports_by_module.items():
+        if len(parts) == 1:
+            import_lines.append(f"    from {module_name} import {parts[0]}")
+        else:
+            import_lines.append(f"    from {module_name} import (")
+            import_lines.extend(f"        {part}," for part in parts)
+            import_lines.append("    )")
 
     # Build the docstring separately so arbitrary user notes cannot terminate it.
     doc_lines = [
@@ -204,38 +285,45 @@ def generate_harness(candidate: Candidate, *, header_note: str | None = None) ->
     lines.append("")
     if candidate.is_async:
         lines.append(f"import asyncio as {_ASYNCIO}")
+    lines.append(f"import collections.abc as {_ABC}")
     lines.append(f"import sys as {_SYS}")
     lines.append("")
     lines.append(f"import atheris as {_ATHERIS}")
     lines.append("")
     lines.append("# Instrument the imported project modules for coverage-guided fuzzing.")
     lines.append(f"with {_ATHERIS}.instrument_imports():")
-    lines.append(f"    {import_line}")
-    lines.append("")
+    lines.extend(import_lines)
     if exception_aliases:
-        lines.append(f"{_EXPECTED} = ({', '.join(exception_aliases)},)")
         lines.append("")
+        lines.append(f"{_EXPECTED} = ({', '.join(exception_aliases)},)")
     helper_code = helpers.render()
     if helper_code:
+        lines.append("")
+        lines.append("")
         lines.append(helper_code)
-        lines.append("")
-        lines.append("")
+    lines.append("")
+    lines.append("")
     lines.append("def TestOneInput(data: bytes) -> None:")
     lines.append(f"    fdp = {_ATHERIS}.FuzzedDataProvider(data)")
     if has_int:
         lines.append(
-            "    # Integers use ConsumeInt(1) ([-128, 127]); edit the bounds for "
-            "length/index/limit arguments."
+            "    # Integers use ConsumeInt(1) ([-128, 127]); non-negative lengths,"
         )
+        lines.append("    # indices and versions use a 0..16 range. Edit the bounds.")
     lines.extend(param_lines)
+    # Iterators and generators are lazy: calling a function that returns one
+    # does not run its body. Exhaust the result so the target really executes.
+    body_indent = "        " if exception_aliases else "    "
     if exception_aliases:
         lines.append("    try:")
-        lines.append(f"        {call}")
+    lines.append(f"{body_indent}result = {call}")
+    lines.append(f"{body_indent}if isinstance(result, {_ABC}.Iterator):")
+    lines.append(f"{body_indent}    for _fuzzkit_item in result:")
+    lines.append(f"{body_indent}        pass")
+    if exception_aliases:
         lines.append(f"    except {_EXPECTED}:")
         lines.append("        # Expected validation error, not a crash.")
         lines.append("        pass")
-    else:
-        lines.append(f"    {call}")
     lines.append("")
     lines.append("")
     lines.append("def main() -> None:")

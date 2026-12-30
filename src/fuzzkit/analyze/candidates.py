@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import builtins
+import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -45,10 +46,14 @@ class TypeSpec:
             return f"dict[{self.args[0].describe()}, {self.args[1].describe()}]"
         if self.kind == "optional":
             return f"optional[{self.args[0].describe()}]"
+        if self.kind == "union":
+            return " | ".join(a.describe() for a in self.args)
         return self.kind
 
     @property
     def is_scalar(self) -> bool:
+        if self.kind == "union":
+            return all(a.is_scalar for a in self.args)
         return self.kind in {"bytes", "str", "int", "float", "bool"}
 
     def leaf_count(self) -> int:
@@ -59,12 +64,14 @@ class TypeSpec:
     def depth(self) -> int:
         if not self.args:
             return 0
+        if self.kind == "union":
+            return max(a.depth() for a in self.args)
         return 1 + max(a.depth() for a in self.args)
 
     def is_hashable(self) -> bool:
         if self.kind in {"bytes", "str", "int", "float", "bool"}:
             return True
-        if self.kind == "tuple":
+        if self.kind in {"tuple", "union"}:
             return all(a.is_hashable() for a in self.args)
         if self.kind in {"tuple_var", "optional", "frozenset"}:
             return self.args[0].is_hashable()
@@ -85,6 +92,8 @@ class TypeSpec:
             return f"dict_of_{self.args[0].tag()}_to_{self.args[1].tag()}"
         if self.kind == "optional":
             return f"optional_of_{self.args[0].tag()}"
+        if self.kind == "union":
+            return "union_of_" + "_or_".join(a.tag() for a in self.args)
         return self.kind
 
 
@@ -153,15 +162,39 @@ _FINAL_NAMES = {"typing.Final", "typing_extensions.Final"}
 
 
 def _make_union(items: Iterable[TypeSpec]) -> TypeSpec | None:
-    items = list(items)
-    non_none = [t for t in items if t.kind != "none"]
-    has_none = any(t.kind == "none" for t in items)
-    if not non_none or len(non_none) > 1:
+    """Build a fuzzable type for a union annotation.
+
+    ``Optional[T]``/``T | None`` becomes ``optional[T]``. Unions of several
+    different types (``str | bytes``, ``Sequence[str] | None``) become a
+    ``union[...]`` node whose branches are selected by the harness. Duplicate
+    branches are collapsed; a union of only ``None`` is unsupported.
+    """
+    non_none: list[TypeSpec] = []
+    has_none = False
+
+    def add(item: TypeSpec) -> None:
+        nonlocal has_none
+        if item.kind == "none":
+            has_none = True
+        elif item.kind == "optional":
+            has_none = True
+            add(item.args[0])
+        elif item.kind == "union":
+            for branch in item.args:
+                add(branch)
+        else:
+            non_none.append(item)
+
+    for item in items:
+        add(item)
+    unique = list(dict.fromkeys(non_none))
+    if not unique:
         return None
-    inner = non_none[0]
-    if inner.kind == "optional":
-        return inner
-    return TypeSpec("optional", (inner,)) if has_none else inner
+    if len(unique) == 1:
+        inner = unique[0]
+        return TypeSpec("optional", (inner,)) if has_none else inner
+    union = TypeSpec("union", tuple(unique))
+    return TypeSpec("optional", (union,)) if has_none else union
 
 
 def _resolve_dotted(node: ast.AST, aliases: dict[str, str]) -> str | None:
@@ -360,6 +393,9 @@ class ParamInfo:
     kind: str = "positional"  # "positional" | "kwonly"
     has_default: bool = False
     fuzzed: bool = True
+    # For parameters with a literal default: True if the default is a
+    # non-negative integer (or tuple of them), False if negative, None unknown.
+    default_nonneg: bool | None = None
 
 
 @dataclass
@@ -546,9 +582,12 @@ _DANGEROUS_ATTRS = {
     "execute",
     "executemany",
     "load_dotenv",
+    "parse_args",
+    "exit",
 }
 _DANGEROUS_BUILTINS = {"open", "input", "exec", "eval", "compile", "breakpoint"}
 _DANGEROUS_ROOTS = {
+    "argparse",
     "socket",
     "requests",
     "httpx",
@@ -898,6 +937,168 @@ def _dangerous_call(node: ast.Call, aliases: dict[str, str]) -> str | None:
     return None
 
 
+class _IOAnalyzer:
+    """Detect IO/network/DB/CLI usage directly or through local helper calls.
+
+    Calls to functions defined in the same module (or imported from another
+    project module) are followed with cycle protection, so a public ``main``
+    that delegates to a helper opening files or building an argparse parser is
+    excluded even though the dangerous call is not in its own body.
+    """
+
+    def __init__(self, modules: list["_ParsedModule"]):
+        self._modules = {pm.module: pm for pm in modules}
+        # (module, qualname) -> (defining module, function node)
+        self._functions: dict[
+            tuple[str, str],
+            tuple["_ParsedModule", ast.FunctionDef | ast.AsyncFunctionDef],
+        ] = {}
+        for pm in modules:
+            for stmt in _iter_top_level_defs(pm.tree.body):
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    self._functions[(pm.module, stmt.name)] = (pm, stmt)
+                elif isinstance(stmt, ast.ClassDef):
+                    for item in stmt.body:
+                        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            self._functions[(pm.module, f"{stmt.name}.{item.name}")] = (
+                                pm,
+                                item,
+                            )
+        self._memo: dict[tuple[str, str], str | None] = {}
+        self._active: set[tuple[str, str]] = set()
+
+    def find_in_function(
+        self,
+        module: str | None,
+        node: ast.FunctionDef | ast.AsyncFunctionDef,
+        qualname: str,
+        *,
+        aliases: dict[str, str] | None = None,
+        is_package: bool | None = None,
+    ) -> str | None:
+        key = (module or "", qualname)
+        if module is not None and key in self._memo:
+            return self._memo[key]
+        if key in self._active:
+            return None
+        self._active.add(key)
+        try:
+            pm = self._modules.get(module or "")
+            result = self._scan(
+                node,
+                aliases if aliases is not None else (pm.aliases if pm else {}),
+                module=module,
+                is_package=(
+                    is_package
+                    if is_package is not None
+                    else bool(pm and pm.path.name == "__init__.py")
+                ),
+            )
+        finally:
+            self._active.discard(key)
+        if module is not None:
+            self._memo[key] = result
+        return result
+
+    def _scan(
+        self,
+        node: ast.FunctionDef | ast.AsyncFunctionDef,
+        aliases: dict[str, str],
+        *,
+        module: str | None,
+        is_package: bool,
+    ) -> str | None:
+        package_parts: list[str] = []
+        if module:
+            parts = module.split(".")
+            package_parts = parts if is_package else parts[:-1]
+        hit: str | None = None
+
+        def walk_scope(nodes: list[ast.stmt], base_aliases: dict[str, str]) -> None:
+            nonlocal hit
+            if hit is not None:
+                return
+            scope_aliases = dict(base_aliases)
+            for sub in _own_nodes(nodes):
+                if isinstance(sub, (ast.Import, ast.ImportFrom)):
+                    _apply_import(sub, scope_aliases, package_parts)
+
+            def visit(current: ast.AST) -> None:
+                nonlocal hit
+                if hit is not None:
+                    return
+                if isinstance(current, ast.Call):
+                    found = _dangerous_call(current, scope_aliases)
+                    if found:
+                        hit = found
+                        return
+                    target = self._resolve_call(module, current.func, scope_aliases)
+                    if target is not None:
+                        target_pm, target_node, target_qualname = target
+                        nested = self.find_in_function(
+                            target_pm.module, target_node, target_qualname
+                        )
+                        if nested:
+                            hit = f"{target_qualname} -> {nested}"
+                            return
+                if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    # Decorators and defaults run in the enclosing scope.
+                    for dec in current.decorator_list:
+                        visit(dec)
+                    for default in list(current.args.defaults) + [
+                        d for d in current.args.kw_defaults if d is not None
+                    ]:
+                        visit(default)
+                    walk_scope(current.body, scope_aliases)
+                    return
+                if isinstance(current, ast.ClassDef):
+                    for dec in current.decorator_list:
+                        visit(dec)
+                    for base in current.bases:
+                        visit(base)
+                    walk_scope(current.body, scope_aliases)
+                    return
+                if isinstance(current, ast.Lambda):
+                    visit(current.body)
+                    return
+                for child in ast.iter_child_nodes(current):
+                    visit(child)
+
+            for sub in nodes:
+                visit(sub)
+
+        walk_scope(node.body, aliases)
+        return hit
+
+    def _resolve_call(
+        self, current_module: str | None, func: ast.AST, aliases: dict[str, str]
+    ) -> tuple["_ParsedModule", ast.FunctionDef | ast.AsyncFunctionDef, str] | None:
+        canonical: str | None = None
+        if isinstance(func, ast.Name):
+            if func.id in aliases:
+                canonical = aliases[func.id]
+            else:
+                target = self._functions.get((current_module or "", func.id))
+                if target is None:
+                    return None
+                return target[0], target[1], func.id
+        elif isinstance(func, ast.Attribute):
+            canonical = _resolve_dotted(func, aliases)
+        if not canonical:
+            return None
+        parts = canonical.split(".")
+        for index in range(len(parts) - 1, 0, -1):
+            module_name = ".".join(parts[:index])
+            if module_name not in self._modules:
+                continue
+            qualname = ".".join(parts[index:])
+            target = self._functions.get((module_name, qualname))
+            if target is not None:
+                return target[0], target[1], qualname
+            return None
+        return None
+
+
 def _find_io_access(
     node: ast.FunctionDef | ast.AsyncFunctionDef,
     aliases: dict[str, str],
@@ -905,66 +1106,124 @@ def _find_io_access(
     module: str | None = None,
     is_package: bool = False,
 ) -> str | None:
-    """Return a description of the first IO/network/DB call, if any.
+    """Direct IO check used when no project-wide index is available."""
+    return _IOAnalyzer([]).find_in_function(
+        module, node, "<direct>", aliases=aliases, is_package=is_package
+    )
 
-    Import aliases and relative imports are resolved through *aliases*, and
-    nested functions/lambdas are inspected as well: a helper defined inside a
-    candidate can still run arbitrary shell or network code when fuzzed.
-    Imports are scoped so a local import only affects its own function rather
-    than leaking into unrelated module-level names.
-    """
-    package_parts: list[str] = []
-    if module:
-        parts = module.split(".")
-        package_parts = parts if is_package else parts[:-1]
-    hit: str | None = None
 
-    def walk_scope(nodes: list[ast.stmt], base_aliases: dict[str, str]) -> None:
-        nonlocal hit
-        if hit is not None:
-            return
-        scope_aliases = dict(base_aliases)
-        for sub in _own_nodes(nodes):
-            if isinstance(sub, (ast.Import, ast.ImportFrom)):
-                _apply_import(sub, scope_aliases, package_parts)
+# Built-in exceptions that commonly signal rejected/invalid input. Explicit
+# ``raise ValueError(...)`` or a documented ``:raises ValueError:`` makes the
+# harness treat it as an expected validation error instead of a crash. Other
+# built-ins (KeyError, IndexError, AssertionError, ...) usually indicate real
+# bugs, so they are deliberately not included.
+_EXPECTED_BUILTIN_ERRORS = frozenset(
+    {
+        "ValueError",
+        "TypeError",
+        "OverflowError",
+        "UnicodeDecodeError",
+        "UnicodeEncodeError",
+    }
+)
 
-        def visit(current: ast.AST) -> None:
-            nonlocal hit
-            if hit is not None:
-                return
-            if isinstance(current, ast.Call):
-                found = _dangerous_call(current, scope_aliases)
-                if found:
-                    hit = found
-                    return
-            if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                # Decorators and defaults run in the enclosing scope.
-                for dec in current.decorator_list:
-                    visit(dec)
-                for default in list(current.args.defaults) + [
-                    d for d in current.args.kw_defaults if d is not None
-                ]:
-                    visit(default)
-                walk_scope(current.body, scope_aliases)
-                return
-            if isinstance(current, ast.ClassDef):
-                for dec in current.decorator_list:
-                    visit(dec)
-                for base in current.bases:
-                    visit(base)
-                walk_scope(current.body, scope_aliases)
-                return
-            if isinstance(current, ast.Lambda):
-                visit(current.body)
-                return
-            for child in ast.iter_child_nodes(current):
-                visit(child)
 
-        for sub in nodes:
-            visit(sub)
+def _leaf_kinds(spec: TypeSpec) -> set[str]:
+    if not spec.args:
+        return {spec.kind}
+    result: set[str] = set()
+    for arg in spec.args:
+        result |= _leaf_kinds(arg)
+    return result
 
-    walk_scope(node.body, aliases)
-    return hit
+
+def _has_text_bytes_union(spec: TypeSpec) -> bool:
+    """True for ``str | bytes``-style annotations (text APIs accepting bytes)."""
+    kinds = _leaf_kinds(spec)
+    return "str" in kinds and bool(kinds & {"bytes", "bytearray"})
+
+
+def _builtin_error_name(name: str) -> str | None:
+    if name in _EXPECTED_BUILTIN_ERRORS:
+        return name
+    if name.startswith("builtins."):
+        bare = name[len("builtins.") :]
+        if bare in _EXPECTED_BUILTIN_ERRORS:
+            return bare
+    return None
+
+
+def _raised_builtin_exceptions(
+    node: ast.FunctionDef | ast.AsyncFunctionDef, aliases: dict[str, str]
+) -> list[str]:
+    found: list[str] = []
+    for sub in _own_nodes(node.body):
+        if not isinstance(sub, ast.Raise) or sub.exc is None:
+            continue
+        target = sub.exc.func if isinstance(sub.exc, ast.Call) else sub.exc
+        resolved: str | None = None
+        if isinstance(target, ast.Name):
+            resolved = aliases.get(target.id, target.id)
+        elif isinstance(target, ast.Attribute):
+            resolved = _resolve_dotted(target, aliases)
+        name = _builtin_error_name(resolved or "")
+        if name and name not in found:
+            found.append(name)
+    return found
+
+
+def _documented_exception_names(doc: str) -> list[str]:
+    """Exception names from Sphinx, Google and NumPy docstring sections."""
+    names: list[str] = []
+    lines = doc.splitlines()
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        match = re.match(r":raises?\s+([A-Za-z_][\w.]*)\s*:", stripped)
+        if match:
+            names.append(match.group(1))
+            continue
+        heading = stripped.rstrip(":").lower()
+        if heading != "raises":
+            continue
+        base_indent = len(line) - len(line.lstrip())
+        next_line = lines[index + 1].strip() if index + 1 < len(lines) else ""
+        if stripped.lower() == "raises" and next_line and set(next_line) <= {"-"}:
+            # NumPy style: ``Raises`` / ``------`` / ``ValueError`` entries.
+            for entry in lines[index + 2 :]:
+                if not entry.strip():
+                    continue
+                indent = len(entry) - len(entry.lstrip())
+                if indent < base_indent:
+                    break
+                if indent == base_indent:
+                    item = re.match(r"([A-Za-z_][\w.]*)", entry.strip())
+                    if item:
+                        names.append(item.group(1))
+        else:
+            # Google style: ``Raises:`` followed by indented ``Name: reason``.
+            entry_indent: int | None = None
+            for entry in lines[index + 1 :]:
+                if not entry.strip():
+                    continue
+                indent = len(entry) - len(entry.lstrip())
+                if indent <= base_indent:
+                    break
+                if entry_indent is None:
+                    entry_indent = indent
+                if indent == entry_indent:
+                    item = re.match(r"([A-Za-z_][\w.]*)\s*:", entry.strip())
+                    if item:
+                        names.append(item.group(1))
+    return names
+
+
+def _documented_builtin_exceptions(doc: str) -> list[str]:
+    found: list[str] = []
+    for raw in _documented_exception_names(doc):
+        name = _builtin_error_name(raw)
+        if name and name not in found:
+            found.append(name)
+    return found
 
 
 def _count_branches(node: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
@@ -1130,6 +1389,23 @@ def _class_is_instantiable(
     return True, ""
 
 
+def _default_nonneg(node: ast.expr | None) -> bool | None:
+    """Whether a literal default value is a non-negative int/sequence of ints."""
+    if node is None:
+        return None
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(
+        node.value, bool
+    ):
+        return node.value >= 0
+    if isinstance(node, (ast.Tuple, ast.List)) and node.elts:
+        flags = [_default_nonneg(item) for item in node.elts]
+        if any(flag is False for flag in flags):
+            return False
+        if all(flag is True for flag in flags):
+            return True
+    return None
+
+
 def _analyze_function(
     node: ast.FunctionDef | ast.AsyncFunctionDef,
     *,
@@ -1145,6 +1421,7 @@ def _analyze_function(
     file_size: int,
     type_aliases: dict[str, ast.expr] | None = None,
     local_classes: dict[str, ast.ClassDef] | None = None,
+    io_analyzer: "_IOAnalyzer | None" = None,
 ) -> tuple[Candidate | None, Excluded | None]:
     qualname = f"{class_name}.{node.name}" if class_name else node.name
 
@@ -1199,7 +1476,9 @@ def _analyze_function(
             else None
         )
         if spec is not None and spec.kind != "none":
-            params.append(ParamInfo(arg.arg, spec, kind, has_default, True))
+            params.append(
+                ParamInfo(arg.arg, spec, kind, has_default, True, _default_nonneg(default))
+            )
             continue
         if not has_default:
             if arg.annotation is None:
@@ -1225,7 +1504,11 @@ def _analyze_function(
                 else None
             )
             if spec is not None and spec.kind != "none":
-                params.append(ParamInfo(arg.arg, spec, "kwonly", has_default, True))
+                params.append(
+                    ParamInfo(
+                        arg.arg, spec, "kwonly", has_default, True, _default_nonneg(default)
+                    )
+                )
                 continue
             if not has_default:
                 if arg.annotation is None:
@@ -1247,14 +1530,41 @@ def _analyze_function(
     if cached and any(p.type is None or not p.type.is_hashable() for p in params):
         return exclude("lru_cache requires hashable arguments")
 
-    io_hit = _find_io_access(
-        node,
-        aliases,
-        module=module,
-        is_package=file_rel.endswith("__init__.py"),
-    )
+    if io_analyzer is not None:
+        io_hit = io_analyzer.find_in_function(
+            module,
+            node,
+            qualname,
+            aliases=aliases,
+            is_package=file_rel.endswith("__init__.py"),
+        )
+    else:
+        io_hit = _find_io_access(
+            node,
+            aliases,
+            module=module,
+            is_package=file_rel.endswith("__init__.py"),
+        )
     if io_hit:
         return exclude(f"uses io/network/db ({io_hit})")
+
+    expected_exceptions = list(expected_exceptions)
+    if any(p.type is not None and _has_text_bytes_union(p.type) for p in params):
+        # Bytes passed to a text API (``str | bytes``) are commonly decoded as
+        # UTF-8; invalid sequences raising UnicodeDecodeError/UnicodeEncodeError
+        # are expected validation errors rather than crashes.
+        for name in ("UnicodeDecodeError", "UnicodeEncodeError"):
+            marker = f"builtins.{name}"
+            if marker not in expected_exceptions:
+                expected_exceptions.append(marker)
+    docstring = ast.get_docstring(node) or ""
+    extra_errors = _raised_builtin_exceptions(node, aliases) + _documented_builtin_exceptions(
+        docstring
+    )
+    for name in extra_errors:
+        marker = f"builtins.{name}"
+        if marker not in expected_exceptions:
+            expected_exceptions.append(marker)
 
     branches = _count_branches(node)
     score = 0.0
@@ -1297,7 +1607,7 @@ def _analyze_function(
         score += 0.5
         reasons.append("defines expected exceptions")
 
-    doc = ast.get_docstring(node)
+    doc = docstring
     candidate = Candidate(
         name=node.name,
         qualname=qualname,
@@ -1415,7 +1725,7 @@ def _build_exception_index(modules: list[_ParsedModule]):
             cache[qname] = result
         return result
 
-    return set(raw_bases), is_exception
+    return set(raw_bases), is_exception, raw_bases
 
 
 def _exception_classes(
@@ -1443,6 +1753,87 @@ def _exception_classes(
     return names
 
 
+def _project_bases(qname: str, raw_bases: dict) -> list[str]:
+    """Direct project-class bases of *qname* (resolved to module.qname)."""
+    result: list[str] = []
+    for resolved, module in raw_bases.get(qname, []):
+        base = resolved
+        if "." not in base:
+            local = f"{module}.{base}"
+            if local in raw_bases:
+                base = local
+        if base in raw_bases and base != qname:
+            result.append(base)
+    return result
+
+
+def _module_dependencies(pm: _ParsedModule, project_modules: set[str]) -> set[str]:
+    deps: set[str] = set()
+    for node in _own_nodes(pm.tree.body):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in project_modules:
+                    deps.add(alias.name)
+    for canonical in pm.aliases.values():
+        parts = canonical.split(".")
+        for index in range(len(parts), 0, -1):
+            prefix = ".".join(parts[:index])
+            if prefix in project_modules:
+                deps.add(prefix)
+                break
+    deps.discard(pm.module)
+    return deps
+
+
+def _foreign_exception_classes(
+    pm: _ParsedModule,
+    modules_by_name: dict[str, _ParsedModule],
+    reachable: set[str],
+    raw_bases: dict,
+    class_keys: set[str],
+    is_exception,
+    local_names: list[str],
+) -> list[str]:
+    """Root exception classes from modules imported (transitively) by *pm*.
+
+    A parser often raises exception classes defined in another module of the
+    same project.  Importing the public root classes of reachable modules lets
+    the harness treat those documented/domain errors as expected validation
+    errors.  Local exceptions already listed in *local_names* are skipped.
+    """
+    covered: set[str] = set()
+    for name in local_names:
+        local_qname = f"{pm.module}.{name}"
+        if local_qname in class_keys:
+            covered.add(local_qname)
+        else:
+            canonical = pm.aliases.get(name)
+            if canonical and canonical in class_keys:
+                covered.add(canonical)
+    public_classes: dict[str, tuple[str, str]] = {}
+    for module_name in sorted(reachable):
+        other = modules_by_name.get(module_name)
+        if other is None or other is pm:
+            continue
+        for stmt in other.tree.body:
+            if (
+                isinstance(stmt, ast.ClassDef)
+                and not stmt.name.startswith("_")
+                and f"{other.module}.{stmt.name}" in class_keys
+                and is_exception(f"{other.module}.{stmt.name}")
+            ):
+                public_classes[f"{other.module}.{stmt.name}"] = (other.module, stmt.name)
+    result: list[str] = []
+    for qname, (module_name, name) in public_classes.items():
+        if qname in covered:
+            continue
+        bases = _project_bases(qname, raw_bases)
+        if any(base in public_classes for base in bases):
+            continue  # covered by its public base class
+        result.append(f"{module_name}:{name}")
+    return result
+
+
 def discover(
     root: Path, *, include_excluded: bool = False
 ) -> tuple[list[Candidate], list[Excluded]]:
@@ -1454,7 +1845,26 @@ def discover(
     entrypoints = _collect_entrypoints(root)
     test_calls = collect_test_references(root)
     modules = _parse_modules(root)
-    class_keys, is_exception = _build_exception_index(modules)
+    io_analyzer = _IOAnalyzer(modules)
+    class_keys, is_exception, raw_bases = _build_exception_index(modules)
+    modules_by_name = {pm.module: pm for pm in modules}
+    project_modules = set(modules_by_name)
+    deps = {pm.module: _module_dependencies(pm, project_modules) for pm in modules}
+    reachable_cache: dict[str, set[str]] = {}
+
+    def reachable_from(module_name: str) -> set[str]:
+        if module_name in reachable_cache:
+            return reachable_cache[module_name]
+        seen: set[str] = set()
+        stack = list(deps.get(module_name, ()))
+        while stack:
+            current = stack.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            stack.extend(deps.get(current, ()))
+        reachable_cache[module_name] = seen
+        return seen
     candidates: list[Candidate] = []
     excluded: list[Excluded] = []
     seen_keys: set[tuple[str, str]] = set()
@@ -1462,6 +1872,17 @@ def discover(
     for pm in modules:
         all_names = _collect_all(pm.tree)
         exceptions = _exception_classes(pm, class_keys, is_exception)
+        exceptions.extend(
+            _foreign_exception_classes(
+                pm,
+                modules_by_name,
+                reachable_from(pm.module),
+                raw_bases,
+                class_keys,
+                is_exception,
+                exceptions,
+            )
+        )
         type_aliases = _collect_type_aliases(pm.tree, pm.aliases)
         local_classes = {
             stmt.name: stmt
@@ -1498,6 +1919,7 @@ def discover(
                 file_size=pm.file_size,
                 type_aliases=type_aliases,
                 local_classes=local_classes,
+                io_analyzer=io_analyzer,
             )
             if cand:
                 seen_keys.add(key)

@@ -28,7 +28,9 @@ def test_init_creates_config_harnesses_and_seeds(sample_project: Path):
     harness = sample_project / ".fuzzkit/targets/decode.py"
     assert harness.is_file()
     text = harness.read_text(encoding="utf-8")
-    assert "from mylib.codec import decode as _fuzzkit_target, CodecError as _FuzzkitExpected0" in text
+    assert "from mylib.codec import (" in text
+    assert "decode as _fuzzkit_target," in text
+    assert "CodecError as _FuzzkitExpected0," in text
     assert "_fuzzkit_atheris.Fuzz()" in text
     compile(text, str(harness), "exec")
 

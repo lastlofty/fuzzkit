@@ -65,6 +65,14 @@ ALIASES = {
         ("None | str", "optional", "optional[str]"),
         ("Optional[Optional[bytes]]", "optional", "optional[bytes]"),
         ("Union[int, None]", "optional", "optional[int]"),
+        ("int | str", "union", "int | str"),
+        ("Union[int, str]", "union", "int | str"),
+        ("Union[int, str, None]", "optional", "optional[int | str]"),
+        ("str | bytes | None", "optional", "optional[str | bytes]"),
+        ("Union[int, int, None]", "optional", "optional[int]"),
+        ("int | int", "int", "int"),
+        ("int | Optional[str]", "optional", "optional[int | str]"),
+        ("Optional[int | bytes] | str", "optional", "optional[int | bytes | str]"),
         ("Final[int]", "int", "int"),
         ('"list[bytes]"', "list", "list[bytes]"),
         ("'Optional[int]'", "optional", "optional[int]"),
@@ -80,9 +88,6 @@ def test_resolve_annotation_ok(expr: str, kind: str, described: str):
 @pytest.mark.parametrize(
     "expr",
     [
-        "int | str",
-        "Union[int, str]",
-        "Union[int, str, None]",
         "dict[list[int], int]",
         "dict[tuple[tuple[int, ...], ...], int]",
         "set[list[int]]",
@@ -116,6 +121,17 @@ def test_typespec_helpers():
     assert TypeSpec("tuple", (TypeSpec("int"), TypeSpec("str"))).is_hashable() is True
     assert TypeSpec("tuple_var", (TypeSpec("list", (TypeSpec("int"),)),)).is_hashable() is False
     assert TypeSpec("dict", (TypeSpec("str"), TypeSpec("int"))).tag() == "dict_of_str_to_int"
+    union = TypeSpec("union", (TypeSpec("str"), TypeSpec("bytes")))
+    assert union.describe() == "str | bytes"
+    assert union.tag() == "union_of_str_or_bytes"
+    assert union.is_scalar is True
+    assert union.depth() == 0
+    assert union.is_hashable() is True
+    assert TypeSpec("union", (TypeSpec("str"), TypeSpec("list", (TypeSpec("int"),)))).is_scalar is False
+    assert (
+        TypeSpec("union", (TypeSpec("str"), TypeSpec("list", (TypeSpec("int"),)))).is_hashable()
+        is False
+    )
 
 
 def test_iter_python_files_filters(sample_project: Path):
@@ -978,3 +994,210 @@ def test_analyzer_ignores_symlinked_sources_and_tests(tmp_path: Path):
     assert iter_python_files(project) == []
     assert discover(project)[0] == []
     assert collect_test_references(project) == set()
+
+
+def test_expected_exceptions_include_raised_and_documented_builtins(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        textwrap.dedent(
+            '''\
+            def raised(data: bytes) -> int:
+                if not data:
+                    raise ValueError("empty")
+                if data == b"t":
+                    raise TypeError("bad type")
+                return len(data)
+
+            def documented(data: bytes) -> int:
+                """Parse data.
+
+                :param data: input
+                :raises ValueError: when data is invalid
+                """
+                return len(data)
+
+            def google_style(data: bytes) -> int:
+                """Parse data.
+
+                Raises:
+                    ValueError: when data is invalid
+                    OverflowError: when data is too large
+                """
+                return len(data)
+
+            def numpy_style(data: bytes) -> int:
+                """Parse data.
+
+                Raises
+                ------
+                TypeError
+                    when data is not bytes
+                """
+                return len(data)
+
+            def bug_like(data: bytes) -> int:
+                if data == b"x":
+                    raise IndexError("bug")
+                raise AssertionError("internal invariant")
+            '''
+        ),
+        encoding="utf-8",
+    )
+    candidates, _ = discover(tmp_path)
+    by_qual = {c.qualname: c for c in candidates}
+    assert by_qual["raised"].expected_exceptions == [
+        "builtins.ValueError",
+        "builtins.TypeError",
+    ]
+    assert by_qual["documented"].expected_exceptions == ["builtins.ValueError"]
+    assert by_qual["google_style"].expected_exceptions == [
+        "builtins.ValueError",
+        "builtins.OverflowError",
+    ]
+    assert by_qual["numpy_style"].expected_exceptions == ["builtins.TypeError"]
+    assert by_qual["bug_like"].expected_exceptions == []
+
+
+def test_io_detection_follows_local_and_imported_helper_calls(tmp_path: Path):
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "helpers.py").write_text(
+        textwrap.dedent(
+            '''\
+            import argparse
+
+            def read_config(name: str) -> str:
+                with open(name) as fh:
+                    return fh.read()
+
+            def parse_cli(argv: list[str]) -> int:
+                parser = argparse.ArgumentParser()
+                parser.add_argument("value")
+                return len(parser.parse_args(argv).value)
+            '''
+        ),
+        encoding="utf-8",
+    )
+    (pkg / "api.py").write_text(
+        textwrap.dedent(
+            '''\
+            from .helpers import read_config
+            from . import helpers
+
+            def load(name: str) -> str:
+                return read_config(name)
+
+            def load_via_module(name: str) -> str:
+                return helpers.read_config(name)
+
+            def cli(argv: list[str]) -> int:
+                return helpers.parse_cli(argv)
+
+            def pure(data: bytes) -> int:
+                return len(data)
+
+            def exits(data: bytes) -> int:
+                import sys
+                if not data:
+                    sys.exit(1)
+                return len(data)
+            '''
+        ),
+        encoding="utf-8",
+    )
+    candidates, excluded = discover(tmp_path, include_excluded=True)
+    assert [c.qualname for c in candidates] == ["pure"]
+    reasons = {e.qualname: e.reason for e in excluded}
+    assert "uses io/network/db" in reasons["load"]
+    assert "read_config" in reasons["load"]
+    assert "read_config" in reasons["load_via_module"]
+    assert "parse_cli" in reasons["cli"]
+    assert "argparse" in reasons["cli"]
+    assert "exit" in reasons["exits"]
+
+
+def test_io_detection_handles_recursive_helper_cycles(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        textwrap.dedent(
+            '''\
+            def a(data: bytes) -> int:
+                if not data:
+                    return b(data)
+                return len(data)
+
+            def b(data: bytes) -> int:
+                if not data:
+                    return a(data)
+                return 0
+
+            def writer(data: bytes) -> int:
+                return c(data)
+
+            def c(data: bytes) -> int:
+                with open("x", "wb") as fh:
+                    fh.write(data)
+                return len(data)
+            '''
+        ),
+        encoding="utf-8",
+    )
+    candidates, excluded = discover(tmp_path, include_excluded=True)
+    assert {c.qualname for c in candidates} == {"a", "b"}
+    reasons = {e.qualname: e.reason for e in excluded}
+    assert "c -> open" in reasons["writer"]
+    assert "open" in reasons["c"]
+
+
+def test_expected_exceptions_include_foreign_root_exception_classes(tmp_path: Path):
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "errors.py").write_text(
+        textwrap.dedent(
+            '''\
+            class BaseError(ValueError):
+                pass
+
+            class SubError(BaseError):
+                pass
+
+            class Helper:
+                pass
+            '''
+        ),
+        encoding="utf-8",
+    )
+    (pkg / "parser.py").write_text(
+        textwrap.dedent(
+            '''\
+            from .errors import BaseError, SubError
+
+            def parse_impl(data: bytes) -> int:
+                if not data:
+                    raise SubError("empty")
+                return len(data)
+            '''
+        ),
+        encoding="utf-8",
+    )
+    (pkg / "api.py").write_text(
+        textwrap.dedent(
+            '''\
+            from .parser import parse_impl
+
+            def parse(data: bytes) -> int:
+                return parse_impl(data)
+            '''
+        ),
+        encoding="utf-8",
+    )
+    candidates, _ = discover(tmp_path)
+    by_key = {(c.module, c.qualname): c for c in candidates}
+    # The parser module imports both classes directly.
+    assert by_key[("pkg.parser", "parse_impl")].expected_exceptions == [
+        "BaseError",
+        "SubError",
+    ]
+    # The API module reaches pkg.errors transitively and gets only the root
+    # public exception class (SubError is covered by its base).
+    assert by_key[("pkg.api", "parse")].expected_exceptions == ["pkg.errors:BaseError"]
