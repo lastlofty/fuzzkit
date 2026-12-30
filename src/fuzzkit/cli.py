@@ -337,6 +337,38 @@ def report(
 
 
 # ---------------------------------------------------------------------------
+# dashboard
+# ---------------------------------------------------------------------------
+
+
+@app.command()
+def dashboard(
+    output: Optional[Path] = typer.Option(
+        None,
+        "--output",
+        "-o",
+        help="Output HTML file or directory (default: .fuzzkit/dashboard.html).",
+    ),
+    runs: int = typer.Option(
+        30, "--runs", help="Include at most this many of the most recent runs."
+    ),
+    project: Optional[Path] = _project_option(),
+):
+    """Build a self-contained HTML dashboard across run history."""
+    from fuzzkit.report.dashboard import write_dashboard
+
+    try:
+        root = _project_dir(project)
+        workspace = Workspace(root)
+        path = write_dashboard(workspace, output, max_runs=runs)
+    except (FuzzkitError, OSError) as exc:
+        _fail(exc)
+        return
+
+    console.print(Text(f"Dashboard written: {path}", style="bold green"), soft_wrap=True)
+
+
+# ---------------------------------------------------------------------------
 # repro
 # ---------------------------------------------------------------------------
 
