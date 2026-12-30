@@ -8,6 +8,22 @@ from pathlib import Path
 from fuzzkit.errors import FuzzkitError
 
 
+def _is_safe_component(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and value not in {".", ".."}
+        and not any(ch in value for ch in ("/", "\\", "\x00", ":"))
+    )
+
+
+def ensure_component(value: str, label: str) -> str:
+    """Validate a single path component such as run id, target or crash id."""
+    if not _is_safe_component(value):
+        raise FuzzkitError(f"Unsafe {label}: {value!r} (path separators are not allowed)")
+    return value
+
+
 @dataclass(frozen=True)
 class Workspace:
     """Paths inside a project that fuzzkit manages.
@@ -64,13 +80,13 @@ class Workspace:
         return self.fuzzkit_dir / ".build"
 
     def target_corpus_dir(self, target: str) -> Path:
-        return self.corpus_dir / target
+        return self.corpus_dir / ensure_component(target, "target name")
 
     def target_seeds_dir(self, target: str) -> Path:
-        return self.seeds_dir / target
+        return self.seeds_dir / ensure_component(target, "target name")
 
     def run_dir(self, run_id: str) -> Path:
-        return self.runs_dir / run_id
+        return self.runs_dir / ensure_component(run_id, "run id")
 
     def resolve(self, path: str | Path) -> Path:
         p = Path(path)
@@ -91,7 +107,9 @@ class Workspace:
         runs = [
             p.name
             for p in self.runs_dir.iterdir()
-            if p.is_dir() and (p / "meta.json").exists()
+            if _is_safe_component(p.name)
+            and p.is_dir()
+            and (p / "meta.json").exists()
         ]
         return sorted(runs)
 
@@ -114,6 +132,7 @@ class Workspace:
             return json.load(fh)
 
     def set_latest_run(self, run_id: str) -> None:
+        ensure_component(run_id, "run id")
         self.fuzzkit_dir.mkdir(parents=True, exist_ok=True)
         self.latest_run_file.write_text(run_id + "\n", encoding="utf-8")
 
@@ -121,7 +140,7 @@ class Workspace:
         run_id = None
         if self.latest_run_file.exists():
             run_id = self.latest_run_file.read_text(encoding="utf-8").strip() or None
-        if run_id and (self.run_dir(run_id) / "meta.json").exists():
+        if run_id and _is_safe_component(run_id) and (self.run_dir(run_id) / "meta.json").exists():
             return run_id
         latest = self.latest_run_id()
         if not latest:

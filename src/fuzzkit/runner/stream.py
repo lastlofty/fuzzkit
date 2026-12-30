@@ -25,7 +25,7 @@ _STAT_RE = re.compile(r"^stat::(?P<key>[a-z_]+):\s*(?P<value>[0-9.]+)\s*$")
 _DONE_RE = re.compile(
     r"^Done\s+(?P<runs>\d+)\s+runs\s+in\s+(?P<seconds>\d+)\s+second"
 )
-_SIZE_UNITS = {"b": 1, "": 1, "kb": 1024, "mb": 1024**2, "gb": 1024**3}
+_SIZE_UNITS = {"b": 1, "": 1, "kb": 1024, "mb": 1024**2, "gb": 1024**3, "tb": 1024**4}
 
 MAX_LOG_LINE_CHARS = 4096
 MAX_CAPTURED_LINES = 20_000
@@ -330,5 +330,7 @@ class Backend:
 
     def rss_limit_mb(self, memory_bytes: int | None = None) -> int:
         mem = memory_bytes or self.config.limits.memory_bytes
-        mem_mb = int(mem / (1024 * 1024))
-        return max(64, int(mem_mb * 0.8))
+        mem_mb = max(1, int(mem / (1024 * 1024)))
+        # Keep libFuzzer's RSS limit below the container memory limit so it
+        # reports a clean OOM/artifact instead of Docker killing the container.
+        return max(1, int(mem_mb * 0.8))

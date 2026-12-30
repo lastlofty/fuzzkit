@@ -164,3 +164,19 @@ def test_write_seeds_rejects_unsafe_target_names(sample_project: Path):
         write_seeds(Workspace(sample_project), chosen)
     # Nothing was written outside or inside the seeds directory.
     assert not (sample_project / ".fuzzkit" / "seeds").exists()
+
+
+def test_seed_literals_ignore_symlinked_test_files(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        "def parse(data: bytes) -> int:\n    return len(data)\n", encoding="utf-8"
+    )
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    outside = tmp_path.parent / f"{tmp_path.name}-outside-test.py"
+    outside.write_text("parse(b'host-only-literal')\n", encoding="utf-8")
+    try:
+        (tests / "test_link.py").symlink_to(outside)
+        items = seed_items(tmp_path, _candidate(tmp_path, "parse"))
+        assert all(data != b"host-only-literal" for _, data in items)
+    finally:
+        outside.unlink(missing_ok=True)

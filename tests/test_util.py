@@ -151,3 +151,18 @@ def test_parse_duration_rejects_non_finite_floats():
             parse_duration(value)
     assert parse_duration(0.5) == 1
     assert parse_duration(2.9) == 2
+
+
+def test_workspace_component_paths_reject_traversal(tmp_path: Path):
+    from fuzzkit.paths import Workspace
+
+    workspace = Workspace(tmp_path)
+    for method, bad in (
+        (workspace.run_dir, "../escape"),
+        (workspace.run_dir, "a/b"),
+        (workspace.target_corpus_dir, ".."),
+        (workspace.target_seeds_dir, "a\\b"),
+        (workspace.set_latest_run, "bad/id"),
+    ):
+        with pytest.raises(FuzzkitError, match="Unsafe"):
+            method(bad)

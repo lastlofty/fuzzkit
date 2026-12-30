@@ -926,3 +926,55 @@ def test_io_detection_self_attribute_chains_and_os_open(tmp_path: Path):
     assert "os.open" in reasons["os_open"]
     assert "io.open" in reasons["io_open"]
     assert "open" in reasons["module_open"]
+
+
+def test_nested_local_imports_do_not_leak_across_scopes(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        textwrap.dedent(
+            '''\
+            import os
+            import subprocess
+
+            def harmless(data: bytes) -> int:
+                def helper():
+                    from subprocess import run as spawn
+                spawn(["true"])
+                return len(data)
+
+            def still_catches_os(data: bytes) -> int:
+                def helper():
+                    from safe import run as os
+                os.system("echo hi")
+                return len(data)
+
+            def local_io(data: bytes) -> int:
+                from subprocess import run
+                run(["true"])
+                return len(data)
+            '''
+        ),
+        encoding="utf-8",
+    )
+    candidates, excluded = discover(tmp_path, include_excluded=True)
+    assert {c.qualname for c in candidates} == {"harmless"}
+    reasons = {e.qualname: e.reason for e in excluded}
+    assert "os.system" in reasons["still_catches_os"]
+    assert "subprocess.run" in reasons["local_io"]
+
+
+def test_analyzer_ignores_symlinked_sources_and_tests(tmp_path: Path):
+    project = tmp_path / "project"
+    project.mkdir()
+    outside_mod = tmp_path / "outside_mod.py"
+    outside_mod.write_text("def parse(data: bytes) -> int:\n    return len(data)\n")
+    (project / "linked_mod.py").symlink_to(outside_mod)
+
+    tests = project / "tests"
+    tests.mkdir()
+    outside_test = tmp_path / "test_outside.py"
+    outside_test.write_text("parse(b'secret-literal')\n")
+    (tests / "test_linked.py").symlink_to(outside_test)
+
+    assert iter_python_files(project) == []
+    assert discover(project)[0] == []
+    assert collect_test_references(project) == set()

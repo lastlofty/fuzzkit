@@ -91,6 +91,8 @@ def _load_fixtures(root: Path) -> list[_Fixture]:
 def _iter_test_files(root: Path) -> list[Path]:
     result: list[Path] = []
     for path in sorted(root.rglob("*.py")):
+        if path.is_symlink():
+            continue
         try:
             rel = path.relative_to(root)
         except ValueError:

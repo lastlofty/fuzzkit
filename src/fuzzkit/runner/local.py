@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import queue
 import shutil
 import signal
 import subprocess
@@ -73,6 +74,28 @@ class LocalBackend(Backend):
         return env
 
     # -------------------------------------------------------------- execution
+    @staticmethod
+    def _kill_group(proc: subprocess.Popen) -> bool:
+        """SIGKILL the child process group if it is still alive.
+
+        Returns ``True`` when a signal was sent (or a fallback kill succeeded).
+        """
+        if proc.poll() is not None:
+            return False
+        try:
+            # start_new_session=True makes the child's process-group id equal
+            # to its pid, so killpg reaches grandchildren as well.
+            os.killpg(proc.pid, signal.SIGKILL)
+            return True
+        except ProcessLookupError:
+            return False
+        except (PermissionError, OSError):
+            try:
+                proc.kill()
+                return True
+            except OSError:
+                return False
+
     def _run(
         self,
         command: list[str],
@@ -86,54 +109,112 @@ class LocalBackend(Backend):
         with self._lock:
             if self._closed:
                 raise FuzzkitError("Local backend has been stopped")
-            proc = subprocess.Popen(
-                command,
-                cwd=str(self.project_dir),
-                env=self._env(),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                text=True,
-                bufsize=1,
-                start_new_session=True,
-            )
+            try:
+                proc = subprocess.Popen(
+                    command,
+                    cwd=str(self.project_dir),
+                    env=self._env(),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    text=True,
+                    bufsize=1,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                raise FuzzkitError(f"Could not start local command: {exc}") from exc
             self._processes.add(proc)
         timed_out = threading.Event()
 
         def _kill() -> None:
-            # If the process already exited naturally, this is not a timeout.
-            if proc.poll() is not None:
-                return
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            if self._kill_group(proc):
                 timed_out.set()
-            except ProcessLookupError:
-                return
-            except (PermissionError, OSError):
-                try:
-                    proc.kill()
-                    timed_out.set()
-                except OSError:
-                    pass
 
-        timer = threading.Timer(wait_seconds, _kill)
+        timer = threading.Timer(max(0.01, wait_seconds), _kill)
         timer.daemon = True
         timer.start()
         output = OutputBuffer()
+
+        # Read stdout on a daemon thread and consume it through a queue so a
+        # grandchild that inherits the pipe cannot block the calling thread
+        # forever after the actual fuzz process exits or is killed.
+        messages: "queue.Queue[object]" = queue.Queue()
+        end = object()
+
+        def _reader() -> None:
+            try:
+                assert proc.stdout is not None
+                for raw in proc.stdout:
+                    messages.put(raw)
+            except Exception:
+                pass
+            finally:
+                messages.put(end)
+
+        reader = threading.Thread(target=_reader, name="fuzzkit-local-reader", daemon=True)
+        reader.start()
+        exit_code: int | None = None
         try:
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                line = line.rstrip("\r\n")
+            while True:
+                try:
+                    item = messages.get(timeout=0.1)
+                except queue.Empty:
+                    if timed_out.is_set():
+                        break
+                    if proc.poll() is not None:
+                        # The leader exited. Give the reader a short grace
+                        # period to flush its final lines, then stop waiting:
+                        # a leftover descendant may still hold stdout open.
+                        try:
+                            item = messages.get(timeout=0.25)
+                        except queue.Empty:
+                            try:
+                                os.killpg(proc.pid, signal.SIGKILL)
+                            except OSError:
+                                pass
+                            break
+                    else:
+                        continue
+                if item is end:
+                    break
+                line = str(item).rstrip("\r\n")
                 line = output.append(line)
                 if on_line is not None:
                     on_line(line)
-            try:
-                exit_code = proc.wait(timeout=max(5.0, wait_seconds))
-            except subprocess.TimeoutExpired:
-                _kill()
-                exit_code = proc.wait(timeout=10)
+            if timed_out.is_set():
+                try:
+                    exit_code = proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    self._kill_group(proc)
+                    try:
+                        exit_code = proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        exit_code = -signal.SIGKILL
+            else:
+                try:
+                    exit_code = proc.wait(timeout=max(5.0, wait_seconds))
+                except subprocess.TimeoutExpired:
+                    if self._kill_group(proc):
+                        timed_out.set()
+                    try:
+                        exit_code = proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        exit_code = -signal.SIGKILL
         finally:
             timer.cancel()
+            # Any abnormal exit from the loop (callback exception, Ctrl-C)
+            # must not leak a running child process.
+            if exit_code is None or proc.poll() is None:
+                self._kill_group(proc)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
             with self._lock:
                 self._processes.discard(proc)
         return ExecResult(
@@ -219,13 +300,7 @@ class LocalBackend(Backend):
             self._closed = True
             procs = list(self._processes)
         for proc in procs:
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
+            self._kill_group(proc)
 
     def close(self) -> None:
         self.stop()

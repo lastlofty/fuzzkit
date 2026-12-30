@@ -12,13 +12,13 @@ def _by_name(root: Path) -> dict:
 
 def test_single_bytes_harness(sample_project: Path):
     source = generate_harness(_by_name(sample_project)["decode"])
-    assert "from mylib.codec import decode, CodecError" in source
-    assert "with atheris.instrument_imports():" in source
-    assert "EXPECTED_EXCEPTIONS = (CodecError,)" in source
+    assert "from mylib.codec import decode as _fuzzkit_target, CodecError as _FuzzkitExpected0" in source
+    assert "with _fuzzkit_atheris.instrument_imports():" in source
+    assert "_FuzzkitExpectedExceptions = (_FuzzkitExpected0,)" in source
     assert "arg0 = data" in source
-    assert "    try:\n        decode(arg0)\n    except EXPECTED_EXCEPTIONS:" in source
-    assert "atheris.Setup(sys.argv, TestOneInput)" in source
-    assert "atheris.Fuzz()" in source
+    assert "    try:\n        _fuzzkit_target(arg0)\n    except _FuzzkitExpectedExceptions:" in source
+    assert "_fuzzkit_atheris.Setup(_fuzzkit_sys.argv, TestOneInput)" in source
+    assert "_fuzzkit_atheris.Fuzz()" in source
     assert 'if __name__ == "__main__":' in source
     compile(source, "harness.py", "exec")
 
@@ -26,18 +26,18 @@ def test_single_bytes_harness(sample_project: Path):
 def test_single_bytes_harness_without_expected_exceptions(tmp_path: Path):
     (tmp_path / "mod.py").write_text("def helper(value: int) -> int:\n    return value * 2\n")
     source = generate_harness(_by_name(tmp_path)["helper"])
-    assert "from mod import helper" in source
+    assert "from mod import helper as _fuzzkit_target" in source
     assert "EXPECTED_EXCEPTIONS" not in source
-    assert "    arg0 = fdp.ConsumeInt(4)\n    helper(arg0)" in source
+    assert "    arg0 = fdp.ConsumeInt(1)\n    _fuzzkit_target(arg0)" in source
     compile(source, "harness.py", "exec")
 
 
 def test_integer_harness_with_module_exceptions(sample_project: Path):
     # Every function in a module that defines an exception class catches it.
     source = generate_harness(_by_name(sample_project)["helper"])
-    assert "from mylib.codec import helper, CodecError" in source
-    assert "    arg0 = fdp.ConsumeInt(4)" in source
-    assert "    try:\n        helper(arg0)\n    except EXPECTED_EXCEPTIONS:" in source
+    assert "from mylib.codec import helper as _fuzzkit_target, CodecError as _FuzzkitExpected0" in source
+    assert "    arg0 = fdp.ConsumeInt(1)" in source
+    assert "    try:\n        _fuzzkit_target(arg0)\n    except _FuzzkitExpectedExceptions:" in source
     compile(source, "harness.py", "exec")
 
 
@@ -134,8 +134,8 @@ def test_kwonly_arguments_are_passed_by_keyword(tmp_path: Path):
     )
     source = generate_harness(_by_name(tmp_path)["parse"])
     compile(source, "harness.py", "exec")
-    assert "    arg1 = fdp.ConsumeInt(4)" in source
-    assert "parse(arg0, limit=arg1)" in source
+    assert "    arg1 = fdp.ConsumeInt(1)" in source
+    assert "_fuzzkit_target(arg0, limit=arg1)" in source
 
 
 def test_method_and_static_harness_calls(tmp_path: Path):
@@ -158,15 +158,15 @@ def test_method_and_static_harness_calls(tmp_path: Path):
     )
     candidates = _by_name(tmp_path)
     method = generate_harness(candidates["decode"])
-    assert "from mod import Codec\n" in method
-    assert "Codec().decode(arg0)" in method
+    assert "from mod import Codec as _fuzzkit_target\n" in method
+    assert "_fuzzkit_target().decode(arg0)" in method
     compile(method, "harness.py", "exec")
     static = generate_harness(candidates["parse"])
-    assert "Codec.parse(arg0)" in static
-    assert "from mod import Codec\n" in static
+    assert "_fuzzkit_target.parse(arg0)" in static
+    assert "from mod import Codec as _fuzzkit_target\n" in static
     compile(static, "harness.py", "exec")
     klass = generate_harness(candidates["build"])
-    assert "Codec.build(arg0)" in klass
+    assert "_fuzzkit_target.build(arg0)" in klass
     compile(klass, "harness.py", "exec")
 
 
@@ -190,16 +190,16 @@ def test_async_function_and_method_harnesses(tmp_path: Path):
     )
     candidates = _by_name(tmp_path)
     fetch = generate_harness(candidates["fetch"])
-    assert "import asyncio\nimport sys" in fetch
-    assert "    asyncio.run(fetch(arg0))" in fetch
+    assert "import asyncio as _fuzzkit_asyncio\nimport sys as _fuzzkit_sys" in fetch
+    assert "    _fuzzkit_asyncio.run(_fuzzkit_target(arg0))" in fetch
     compile(fetch, "harness.py", "exec")
 
     method = generate_harness(candidates["decode"])
-    assert "asyncio.run(Codec().decode(arg0))" in method
+    assert "_fuzzkit_asyncio.run(_fuzzkit_target().decode(arg0))" in method
     compile(method, "harness.py", "exec")
 
     static = generate_harness(candidates["parse"])
-    assert "asyncio.run(Worker.parse(arg0))" in static
+    assert "_fuzzkit_asyncio.run(_fuzzkit_target.parse(arg0))" in static
     compile(static, "harness.py", "exec")
 
 
@@ -218,9 +218,9 @@ def test_async_harness_keeps_expected_exceptions(tmp_path: Path):
         )
     )
     source = generate_harness(_by_name(tmp_path)["fetch"])
-    assert "from mod import fetch, FetchError" in source
-    assert "EXPECTED_EXCEPTIONS = (FetchError,)" in source
-    assert "    try:\n        asyncio.run(fetch(arg0))\n    except EXPECTED_EXCEPTIONS:" in source
+    assert "from mod import fetch as _fuzzkit_target, FetchError as _FuzzkitExpected0" in source
+    assert "_FuzzkitExpectedExceptions = (_FuzzkitExpected0,)" in source
+    assert "    try:\n        _fuzzkit_asyncio.run(_fuzzkit_target(arg0))\n    except _FuzzkitExpectedExceptions:" in source
     compile(source, "harness.py", "exec")
 
 
@@ -277,8 +277,8 @@ def test_harness_accepts_hand_built_candidate():
         params=[ParamInfo("data", TypeSpec("bytes"))],
     )
     source = generate_harness(candidate)
-    assert "from pkg.mod import parse" in source
-    assert "parse(arg0)" in source
+    assert "from pkg.mod import parse as _fuzzkit_target" in source
+    assert "_fuzzkit_target(arg0)" in source
     compile(source, "harness.py", "exec")
 
 
@@ -301,11 +301,11 @@ def test_skipped_positional_uses_keyword_arguments(tmp_path: Path):
     source = generate_harness(candidates["parse_kw"])
     compile(source, "harness.py", "exec")
     assert "arg0 = fdp.ConsumeBytes(" in source
-    assert "parse_kw(data=arg0, verbose=arg1)" in source
+    assert "_fuzzkit_target(data=arg0, verbose=arg1)" in source
 
     source = generate_harness(candidates["parse_mixed"])
     compile(source, "harness.py", "exec")
-    assert "parse_mixed(arg0, extra=arg1, flag=arg2)" in source
+    assert "_fuzzkit_target(arg0, extra=arg1, flag=arg2)" in source
 
 
 def test_bytearray_memoryview_frozenset_and_empty_tuple(tmp_path: Path):
@@ -334,15 +334,100 @@ def test_bytearray_memoryview_frozenset_and_empty_tuple(tmp_path: Path):
     assert "arg0 = bytearray(fdp.ConsumeBytes(" in source
     assert "arg1 = memoryview(fdp.ConsumeBytes(" in source
     assert "arg2 = _consume_frozenset_of_str(fdp)" in source
-    assert "parse_views(arg0, arg1, arg2)" in source
+    assert "_fuzzkit_target(arg0, arg1, arg2)" in source
 
     source = generate_harness(candidates["parse_one"])
     compile(source, "harness.py", "exec")
     assert "arg0 = memoryview(data)" in source
-    assert "parse_one(arg0)" in source
+    assert "_fuzzkit_target(arg0)" in source
 
     source = generate_harness(candidates["parse_tuple"])
     compile(source, "harness.py", "exec")
     assert "def _consume_tuple(fdp):" in source
     assert "return ()" in source
     assert "arg0 = _consume_tuple(fdp)" in source
+
+
+def test_harness_aliases_target_names_that_collide_with_harness_globals(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        textwrap.dedent(
+            '''\
+            class EXPECTED_EXCEPTIONS(ValueError):
+                pass
+
+            def main(data: bytes) -> int:
+                if data == b"x":
+                    raise EXPECTED_EXCEPTIONS("x")
+                return len(data)
+
+            def sys(data: bytes) -> int:
+                return len(data)
+
+            def atheris(data: bytes) -> int:
+                return len(data)
+            '''
+        ),
+        encoding="utf-8",
+    )
+    candidates = _by_name(tmp_path)
+    main_harness = generate_harness(candidates["main"])
+    assert "from mod import main as _fuzzkit_target" in main_harness
+    assert "EXPECTED_EXCEPTIONS as _FuzzkitExpected0" in main_harness
+    assert "def main() -> None:" in main_harness
+    compile(main_harness, "harness.py", "exec")
+    assert "from mod import sys as _fuzzkit_target" in generate_harness(candidates["sys"])
+    assert "from mod import atheris as _fuzzkit_target" in generate_harness(candidates["atheris"])
+    for candidate in candidates.values():
+        compile(generate_harness(candidate), "harness.py", "exec")
+
+
+def test_harness_does_not_shadow_harness_main_when_target_is_main(tmp_path: Path, monkeypatch):
+    import contextlib
+    import sys
+    import types
+
+    (tmp_path / "mod.py").write_text(
+        "def main(data: bytes) -> int:\n    return len(data)\n", encoding="utf-8"
+    )
+    source = generate_harness(_by_name(tmp_path)["main"])
+    fake_atheris = types.ModuleType("atheris")
+    fake_atheris.instrument_imports = contextlib.nullcontext  # type: ignore[attr-defined]
+    fake_atheris.FuzzedDataProvider = lambda data: data  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "atheris", fake_atheris)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "mod", raising=False)
+    namespace: dict = {"__name__": "harness_under_test"}
+    exec(compile(source, "harness.py", "exec"), namespace)
+    assert callable(namespace["main"])
+    namespace["TestOneInput"](b"abc")
+    monkeypatch.delitem(sys.modules, "mod", raising=False)
+
+
+def test_harness_header_note_cannot_break_docstring(tmp_path: Path):
+    import ast
+
+    (tmp_path / "mod.py").write_text(
+        "def parse(data: bytes) -> int:\n    return len(data)\n", encoding="utf-8"
+    )
+    note = 'ends with """ and a backslash \\'
+    source = generate_harness(_by_name(tmp_path)["parse"], header_note=note)
+    ast.parse(source)
+    compile(source, "harness.py", "exec")
+    assert "Atheris harness for" in source
+
+
+def test_generated_int_bounds_are_small_and_documented(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        textwrap.dedent(
+            '''\
+            def parse(data: bytes, start: int, limit: int | None = None) -> int:
+                return len(data) + start
+            '''
+        ),
+        encoding="utf-8",
+    )
+    source = generate_harness(_by_name(tmp_path)["parse"])
+    assert "fdp.ConsumeInt(1)" in source
+    assert "ConsumeInt(4)" not in source
+    assert "edit the bounds" in source.lower()
+    compile(source, "harness.py", "exec")

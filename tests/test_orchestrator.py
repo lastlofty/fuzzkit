@@ -613,3 +613,95 @@ def test_run_fuzz_all_workers_failing_is_an_error(tmp_path: Path, monkeypatch):
     assert backend.closed is True
     meta = read_json(Workspace(project).run_dir(Workspace(project).latest_run_id()) / "meta.json")
     assert meta["status"] == "failed"
+
+
+def test_run_fuzz_backend_creation_failure_finalizes_run_metadata(tmp_path: Path, monkeypatch):
+    project = tmp_path / "proj"
+    write_fake_project(project)
+
+    def broken_create(*args, **kwargs):
+        raise FuzzkitError("unknown backend")
+
+    monkeypatch.setattr(orchestrator, "create_backend", broken_create)
+    with pytest.raises(FuzzkitError, match="unknown backend"):
+        orchestrator.run_fuzz(project, time_seconds=5, workers=1, seed=1, backend_name="fake")
+    workspace = Workspace(project)
+    run_ids = workspace.list_run_ids()
+    assert len(run_ids) == 1
+    meta = read_json(workspace.run_dir(run_ids[0]) / "meta.json")
+    assert meta["status"] == "failed"
+    assert meta["error"] == "unknown backend"
+    assert meta["finished_at"] is not None
+    assert not workspace.latest_run_file.exists()
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"time_seconds": 0},
+        {"time_seconds": -1},
+        {"time_seconds": True},
+        {"time_seconds": 1.5},
+        {"workers": 0},
+        {"workers": True},
+        {"workers": 1.5},
+        {"seed": "1"},
+        {"seed": True},
+    ],
+)
+def test_run_fuzz_rejects_invalid_cli_values(tmp_path: Path, monkeypatch, kwargs):
+    project = tmp_path / "proj"
+    write_fake_project(project)
+    backend = _fake_backend(monkeypatch, project)
+    with pytest.raises(FuzzkitError):
+        orchestrator.run_fuzz(project, backend_name="fake", **kwargs)
+    assert backend.fuzz_calls == []
+    assert not (project / ".fuzzkit" / "runs").exists()
+
+
+def test_run_fuzz_caps_merged_corpus_and_cleans_overflowing_out_files(
+    tmp_path: Path, monkeypatch
+):
+    project = tmp_path / "proj"
+    write_fake_project(project, workers=1, seed=3, time="10s")
+    backend = _fake_backend(monkeypatch, project)
+    monkeypatch.setattr(orchestrator, "MAX_CORPUS_FILE_BYTES", 4)
+    monkeypatch.setattr(orchestrator, "MAX_OUT_FILES_PER_ATTEMPT", 2)
+    state = {"attempts": 0}
+
+    def fuzz(spec, on_line):
+        state["attempts"] += 1
+        out = Path(spec.out_dir)
+        if state["attempts"] == 1:
+            (out / "crash-a").write_bytes(b"a\xff")
+            (out / "crash-b").write_bytes(b"b\xff")
+            (out / "crash-c").write_bytes(b"c\xff")
+            return ExecResult(
+                exit_code=77, output="SUMMARY: libFuzzer: fuzz target exited", duration=0.01
+            )
+        # Overflow files from attempt 1 must not leak into attempt 2.
+        assert not (out / "crash-c").exists()
+        (spec.corpus_dir / "small").write_bytes(b"ok")
+        (spec.corpus_dir / "huge").write_bytes(b"123456789")
+        return ExecResult(exit_code=0, output="Done 0 runs in 0 second(s)", duration=0.01)
+
+    backend.fuzz_handler = fuzz
+    outcome = orchestrator.run_fuzz(
+        project, time_seconds=10, workers=1, seed=3, backend_name="fake", minimize=False
+    )
+    archived = sorted(
+        p.name for p in (outcome.run_dir / "raw" / "decode").glob("worker-0-a1-*")
+    )
+    assert archived == ["worker-0-a1-crash-a", "worker-0-a1-crash-b"]
+    run_corpus = outcome.run_dir / "corpus" / "decode"
+    assert sorted(p.read_bytes() for p in run_corpus.iterdir()) == [b"ok"]
+    persistent = Workspace(project).target_corpus_dir("decode")
+    assert sorted(p.read_bytes() for p in persistent.iterdir()) == [b"ok"]
+
+
+def test_reproduce_crash_rejects_unsafe_crash_id(tmp_path: Path, monkeypatch):
+    project = tmp_path / "proj"
+    write_fake_project(project)
+    _fake_backend(monkeypatch, project)
+    with pytest.raises(FuzzkitError, match="Unsafe crash id"):
+        orchestrator.reproduce_crash(project, "../outside", backend_name="fake")

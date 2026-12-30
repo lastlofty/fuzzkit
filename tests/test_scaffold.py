@@ -28,8 +28,8 @@ def test_init_creates_config_harnesses_and_seeds(sample_project: Path):
     harness = sample_project / ".fuzzkit/targets/decode.py"
     assert harness.is_file()
     text = harness.read_text(encoding="utf-8")
-    assert "from mylib.codec import decode, CodecError" in text
-    assert "atheris.Fuzz()" in text
+    assert "from mylib.codec import decode as _fuzzkit_target, CodecError as _FuzzkitExpected0" in text
+    assert "_fuzzkit_atheris.Fuzz()" in text
     compile(text, str(harness), "exec")
 
     gitignore = (sample_project / ".fuzzkit" / ".gitignore").read_text(encoding="utf-8")
@@ -57,7 +57,7 @@ def test_init_force_rewrites_harness(sample_project: Path):
     harness = sample_project / ".fuzzkit/targets/decode.py"
     harness.write_text("# edited by hand\n", encoding="utf-8")
     init_project(sample_project, force=True)
-    assert "atheris.Setup" in harness.read_text(encoding="utf-8")
+    assert "_fuzzkit_atheris.Setup" in harness.read_text(encoding="utf-8")
 
 
 def test_init_without_seeds(sample_project: Path):
@@ -98,8 +98,8 @@ def test_init_generates_async_harness(tmp_path: Path):
     result = init_project(tmp_path)
     assert [c.name for c in result.candidates] == ["fetch"]
     harness = (tmp_path / ".fuzzkit/targets/fetch.py").read_text(encoding="utf-8")
-    assert "import asyncio" in harness
-    assert "asyncio.run(fetch(arg0))" in harness
+    assert "import asyncio as _fuzzkit_asyncio" in harness
+    assert "_fuzzkit_asyncio.run(_fuzzkit_target(arg0))" in harness
     compile(harness, "harness.py", "exec")
 
 
@@ -118,8 +118,8 @@ def test_init_on_demo_repo(demo_copy: Path):
         assert candidate.expected_exceptions == ["ParseError", "ProtocolError"]
         assert result.seed_counts[candidate.name] >= 4
         source = (demo_copy / ".fuzzkit/targets" / f"{candidate.name}.py").read_text(encoding="utf-8")
-        assert "EXPECTED_EXCEPTIONS = (ParseError, ProtocolError,)" in source
-        assert "with atheris.instrument_imports():" in source
+        assert "_FuzzkitExpectedExceptions = (_FuzzkitExpected0, _FuzzkitExpected1,)" in source
+        assert "with _fuzzkit_atheris.instrument_imports():" in source
         compile(source, "harness.py", "exec")
     config = FuzzkitConfig.load(demo_copy / "fuzzkit.yaml")
     assert {t.name for t in config.targets} == {"decode-escapes", "parse-packet"}
@@ -135,7 +135,7 @@ def test_init_refuses_existing_harnesses_without_config(sample_project: Path):
     assert harness.read_text(encoding="utf-8") == "# hand edited\n"
     assert not (sample_project / "fuzzkit.yaml").exists()
     init_project(sample_project, force=True)
-    assert "atheris.Setup" in harness.read_text(encoding="utf-8")
+    assert "_fuzzkit_atheris.Setup" in harness.read_text(encoding="utf-8")
     assert (sample_project / "fuzzkit.yaml").is_file()
 
 

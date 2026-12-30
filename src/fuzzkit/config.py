@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import math
+import os
+import re
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
@@ -14,6 +17,7 @@ from fuzzkit.util import parse_duration, parse_size
 
 SUPPORTED_VERSION = 1
 SUPPORTED_INPUTS = ("bytes", "str")
+_PYTHON_VERSION_RE = re.compile(r"^\d+(?:\.\d+){1,2}$")
 
 
 def _check_relative_path(value: Any, label: str) -> str:
@@ -264,8 +268,13 @@ class FuzzkitConfig:
                 f"Unsupported fuzzkit.yaml version {self.version!r} "
                 f"(this fuzzkit understands version {SUPPORTED_VERSION})"
             )
-        if not isinstance(self.python, str) or not self.python.strip():
-            raise FuzzkitError("python must be a version string like '3.12'")
+        if not isinstance(self.python, str) or not _PYTHON_VERSION_RE.fullmatch(
+            self.python
+        ):
+            raise FuzzkitError(
+                "python must be a version string like '3.12' "
+                f"(no tags, whitespace or extra text), got {self.python!r}"
+            )
         if not self.targets:
             raise FuzzkitError("fuzzkit.yaml defines no targets")
         seen: set[str] = set()
@@ -310,7 +319,18 @@ class FuzzkitConfig:
 
     def save(self, path: Path) -> None:
         self.validate()
-        path.write_text(self.to_yaml(), encoding="utf-8")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name, suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(self.to_yaml())
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "FuzzkitConfig":

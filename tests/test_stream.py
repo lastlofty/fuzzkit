@@ -195,3 +195,15 @@ def test_output_buffer_bounds_untrusted_output():
     assert len(small.lines) <= MAX_CAPTURED_LINES + 1
     assert small.lines[-1] == "...[output truncated]"
     assert len(small.text()) <= MAX_CAPTURED_CHARS + 100
+
+
+def test_rss_limit_stays_below_small_container_memory():
+    from fuzzkit.config import LimitsConfig
+    from fuzzkit.runner.stream import Backend
+
+    class DummyBackend(Backend):
+        pass
+
+    backend = DummyBackend("/tmp", type("Cfg", (), {"limits": LimitsConfig(memory="16m")})())
+    limit = backend.rss_limit_mb(16 * 1024**2)
+    assert 0 < limit < 16

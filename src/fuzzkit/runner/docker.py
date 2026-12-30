@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import platform
 import shutil
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -77,6 +78,9 @@ def needs_clang(config: FuzzkitConfig) -> bool:
 
 def render_dockerfile(config: FuzzkitConfig, *, clang: bool | None = None) -> str:
     """Generate the Dockerfile used to build the project sandbox image."""
+    # Validate before interpolating values such as ``config.python`` into the
+    # Dockerfile (e.g. reject newlines that could inject Dockerfile commands).
+    config.validate()
     if clang is None:
         clang = needs_clang(config)
     lines: list[str] = []
@@ -246,11 +250,13 @@ class DockerBackend(Backend):
         except ImageNotFound:
             pass
 
-        context_dir = self.project_dir / ".fuzzkit" / ".build" / self.image_tag.rsplit(":", 1)[-1]
-        if context_dir.exists():
-            shutil.rmtree(context_dir, ignore_errors=True)
-        context_dir.mkdir(parents=True, exist_ok=True)
-        (context_dir / "Dockerfile").write_text(self.dockerfile, encoding="utf-8")
+        build_root = self.project_dir / ".fuzzkit" / ".build"
+        build_root.mkdir(parents=True, exist_ok=True)
+        # Each concurrent prepare needs its own build context: sharing one
+        # deterministic directory lets parallel builds delete each other's files.
+        context_dir = Path(
+            tempfile.mkdtemp(prefix=f"{self.image_tag.rsplit(':', 1)[-1]}-", dir=str(build_root))
+        )
         log(f"Preparing build context for {self.image_tag} ...")
 
         def _ignore(directory: str, names: list[str]) -> set[str]:
@@ -260,29 +266,35 @@ class DockerBackend(Backend):
                     ignored.add(name)
             return ignored
 
-        shutil.copytree(self.project_dir, context_dir / "project", ignore=_ignore, symlinks=True)
-
-        log(f"Building sandbox image {self.image_tag} (first build installs dependencies)...")
         try:
-            # Use the low-level API: ``images.build(decode=True)`` is broken with
-            # some docker-py/engine combinations (it tries to .decode() dicts).
-            stream = client.api.build(
-                path=str(context_dir),
-                dockerfile="Dockerfile",
-                tag=self.image_tag,
-                rm=True,
-                forcerm=True,
-                pull=False,
-                decode=False,
-                labels={"fuzzkit.version": __version__},
+            (context_dir / "Dockerfile").write_text(self.dockerfile, encoding="utf-8")
+            shutil.copytree(
+                self.project_dir, context_dir / "project", ignore=_ignore, symlinks=True
             )
-            self._consume_build_stream(stream, log)
-        except FuzzkitError:
-            raise
-        except Exception as exc:  # pragma: no cover - depends on docker engine
-            # Fall back to the docker CLI (BuildKit) when the SDK builder fails
-            if not self._build_with_cli(context_dir, log):
-                raise FuzzkitError(f"Failed to build sandbox image: {exc}") from exc
+            log(
+                f"Building sandbox image {self.image_tag} "
+                "(first build installs dependencies)..."
+            )
+            try:
+                # Use the low-level API: ``images.build(decode=True)`` is broken with
+                # some docker-py/engine combinations (it tries to .decode() dicts).
+                stream = client.api.build(
+                    path=str(context_dir),
+                    dockerfile="Dockerfile",
+                    tag=self.image_tag,
+                    rm=True,
+                    forcerm=True,
+                    pull=False,
+                    decode=False,
+                    labels={"fuzzkit.version": __version__},
+                )
+                self._consume_build_stream(stream, log)
+            except FuzzkitError:
+                raise
+            except Exception as exc:  # pragma: no cover - depends on docker engine
+                # Fall back to the docker CLI (BuildKit) when the SDK builder fails
+                if not self._build_with_cli(context_dir, log):
+                    raise FuzzkitError(f"Failed to build sandbox image: {exc}") from exc
         finally:
             shutil.rmtree(context_dir, ignore_errors=True)
         self._prepared = True
@@ -473,8 +485,12 @@ class DockerBackend(Backend):
                     status = container.wait(timeout=max(5.0, wait_seconds))
                     exit_code = int(status.get("StatusCode", 1))
                 except Exception:
-                    exit_code = 137
-                    timed_out.set()
+                    if timed_out.is_set():
+                        exit_code = 137
+                    else:
+                        # A daemon/API error is not a target timeout; surface it
+                        # instead of silently producing a fake timeout artifact.
+                        raise
             finally:
                 timer.cancel()
             return ExecResult(
@@ -542,6 +558,7 @@ class DockerBackend(Backend):
             input_dir = work / "in"
             out_dir = work / "out"
             input_dir.mkdir(mode=0o755)
+            os.chmod(input_dir, 0o755)
             out_dir.mkdir(mode=0o777)
             os.chmod(out_dir, 0o777)
             input_file = input_dir / "input"

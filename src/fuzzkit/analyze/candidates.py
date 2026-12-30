@@ -610,6 +610,8 @@ def iter_python_files(root: Path) -> list[Path]:
     root = root.resolve()
     found: list[Path] = []
     for path in sorted(root.rglob("*.py")):
+        if path.is_symlink():
+            continue
         try:
             rel = path.relative_to(root)
         except ValueError:
@@ -646,39 +648,53 @@ def module_name_for(root: Path, path: Path) -> str | None:
     return ".".join(parts)
 
 
+def _apply_import(
+    node: ast.Import | ast.ImportFrom,
+    aliases: dict[str, str],
+    package_parts: list[str],
+) -> None:
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            if alias.asname:
+                aliases[alias.asname] = alias.name
+            else:
+                # ``import a.b`` binds ``a``
+                top = alias.name.split(".")[0]
+                aliases.setdefault(top, top)
+        return
+    if node.level:
+        if node.level > len(package_parts):
+            return
+        base_parts = package_parts[: len(package_parts) - (node.level - 1)]
+        if node.module:
+            base_parts = base_parts + node.module.split(".")
+        base = ".".join(base_parts)
+    else:
+        base = node.module or ""
+    for alias in node.names:
+        if alias.name == "*":
+            continue
+        canonical = f"{base}.{alias.name}" if base else alias.name
+        aliases[alias.asname or alias.name] = canonical
+
+
 def _collect_aliases(
     tree: ast.Module, module: str | None = None, is_package: bool = False
 ) -> dict[str, str]:
-    """Map local names to canonical dotted names, including relative imports."""
+    """Map module-level names to canonical dotted names, including relative imports.
+
+    Only imports executed in module scope (including top-level ``if``/``try``
+    blocks) are collected; imports inside functions or classes belong to those
+    local scopes and must not overwrite module aliases.
+    """
     aliases: dict[str, str] = {}
     package_parts: list[str] = []
     if module:
         parts = module.split(".")
         package_parts = parts if is_package else parts[:-1]
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.asname:
-                    aliases[alias.asname] = alias.name
-                else:
-                    # ``import a.b`` binds ``a``
-                    top = alias.name.split(".")[0]
-                    aliases.setdefault(top, top)
-        elif isinstance(node, ast.ImportFrom):
-            if node.level:
-                if not module or node.level > len(package_parts):
-                    continue
-                base_parts = package_parts[: len(package_parts) - (node.level - 1)]
-                if node.module:
-                    base_parts = base_parts + node.module.split(".")
-                base = ".".join(base_parts)
-            else:
-                base = node.module or ""
-            for alias in node.names:
-                if alias.name == "*":
-                    continue
-                canonical = f"{base}.{alias.name}" if base else alias.name
-                aliases[alias.asname or alias.name] = canonical
+    for node in _own_nodes(tree.body):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            _apply_import(node, aliases, package_parts)
     return aliases
 
 
@@ -802,6 +818,8 @@ def collect_test_references(root: Path) -> set[str]:
     """Names of functions called from test files (``tests/**/test_*.py``)."""
     names: set[str] = set()
     for path in root.rglob("*.py"):
+        if path.is_symlink():
+            continue
         try:
             rel = path.relative_to(root)
         except ValueError:
@@ -847,48 +865,106 @@ def _is_self_receiver(node: ast.AST) -> bool:
     return isinstance(node, ast.Name) and node.id in {"self", "cls"}
 
 
+def _dangerous_call(node: ast.Call, aliases: dict[str, str]) -> str | None:
+    func = node.func
+    resolved: str | None
+    if isinstance(func, ast.Name):
+        resolved = aliases.get(func.id, func.id)
+    elif isinstance(func, ast.Attribute):
+        resolved = _resolve_dotted(func, aliases)
+    else:
+        resolved = None
+    if resolved:
+        if resolved.startswith("builtins."):
+            resolved = resolved[len("builtins.") :]
+        if resolved in _DANGEROUS_BUILTINS:
+            return resolved
+        if resolved in {"io.open", "io.FileIO", "io.open_code"}:
+            return resolved
+        if resolved.startswith("urllib."):
+            attr = resolved.rsplit(".", 1)[-1]
+            if resolved.startswith("urllib.request") or attr in {"urlopen", "urlretrieve"}:
+                return resolved
+        else:
+            for root in sorted(_DANGEROUS_ROOTS):
+                if resolved == root or resolved.startswith(root + "."):
+                    return resolved
+            parts = resolved.split(".")
+            if parts[0] == "os" and len(parts) >= 2 and parts[1] in _OS_DANGEROUS:
+                return f"os.{parts[1]}"
+    if isinstance(func, ast.Attribute) and func.attr in _DANGEROUS_ATTRS:
+        if not _is_self_receiver(func.value):
+            return func.attr
+    return None
+
+
 def _find_io_access(
-    node: ast.FunctionDef | ast.AsyncFunctionDef, aliases: dict[str, str]
+    node: ast.FunctionDef | ast.AsyncFunctionDef,
+    aliases: dict[str, str],
+    *,
+    module: str | None = None,
+    is_package: bool = False,
 ) -> str | None:
     """Return a description of the first IO/network/DB call, if any.
 
     Import aliases and relative imports are resolved through *aliases*, and
     nested functions/lambdas are inspected as well: a helper defined inside a
     candidate can still run arbitrary shell or network code when fuzzed.
+    Imports are scoped so a local import only affects its own function rather
+    than leaking into unrelated module-level names.
     """
-    for sub in ast.walk(node):
-        if not isinstance(sub, ast.Call):
-            continue
-        func = sub.func
-        resolved: str | None
-        if isinstance(func, ast.Name):
-            resolved = aliases.get(func.id, func.id)
-        elif isinstance(func, ast.Attribute):
-            resolved = _resolve_dotted(func, aliases)
-        else:
-            resolved = None
-        if resolved:
-            if resolved.startswith("builtins."):
-                resolved = resolved[len("builtins.") :]
-            if resolved in _DANGEROUS_BUILTINS:
-                return resolved
-            if resolved in {"io.open", "io.FileIO", "io.open_code"}:
-                return resolved
-            if resolved.startswith("urllib."):
-                attr = resolved.rsplit(".", 1)[-1]
-                if resolved.startswith("urllib.request") or attr in {"urlopen", "urlretrieve"}:
-                    return resolved
-            else:
-                for root in sorted(_DANGEROUS_ROOTS):
-                    if resolved == root or resolved.startswith(root + "."):
-                        return resolved
-                parts = resolved.split(".")
-                if parts[0] == "os" and len(parts) >= 2 and parts[1] in _OS_DANGEROUS:
-                    return f"os.{parts[1]}"
-        if isinstance(func, ast.Attribute) and func.attr in _DANGEROUS_ATTRS:
-            if not _is_self_receiver(func.value):
-                return func.attr
-    return None
+    package_parts: list[str] = []
+    if module:
+        parts = module.split(".")
+        package_parts = parts if is_package else parts[:-1]
+    hit: str | None = None
+
+    def walk_scope(nodes: list[ast.stmt], base_aliases: dict[str, str]) -> None:
+        nonlocal hit
+        if hit is not None:
+            return
+        scope_aliases = dict(base_aliases)
+        for sub in _own_nodes(nodes):
+            if isinstance(sub, (ast.Import, ast.ImportFrom)):
+                _apply_import(sub, scope_aliases, package_parts)
+
+        def visit(current: ast.AST) -> None:
+            nonlocal hit
+            if hit is not None:
+                return
+            if isinstance(current, ast.Call):
+                found = _dangerous_call(current, scope_aliases)
+                if found:
+                    hit = found
+                    return
+            if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                # Decorators and defaults run in the enclosing scope.
+                for dec in current.decorator_list:
+                    visit(dec)
+                for default in list(current.args.defaults) + [
+                    d for d in current.args.kw_defaults if d is not None
+                ]:
+                    visit(default)
+                walk_scope(current.body, scope_aliases)
+                return
+            if isinstance(current, ast.ClassDef):
+                for dec in current.decorator_list:
+                    visit(dec)
+                for base in current.bases:
+                    visit(base)
+                walk_scope(current.body, scope_aliases)
+                return
+            if isinstance(current, ast.Lambda):
+                visit(current.body)
+                return
+            for child in ast.iter_child_nodes(current):
+                visit(child)
+
+        for sub in nodes:
+            visit(sub)
+
+    walk_scope(node.body, aliases)
+    return hit
 
 
 def _count_branches(node: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
@@ -1171,7 +1247,12 @@ def _analyze_function(
     if cached and any(p.type is None or not p.type.is_hashable() for p in params):
         return exclude("lru_cache requires hashable arguments")
 
-    io_hit = _find_io_access(node, aliases)
+    io_hit = _find_io_access(
+        node,
+        aliases,
+        module=module,
+        is_package=file_rel.endswith("__init__.py"),
+    )
     if io_hit:
         return exclude(f"uses io/network/db ({io_hit})")
 

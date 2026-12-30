@@ -254,3 +254,38 @@ def test_load_unreadable_files(tmp_path: Path):
     as_dir.mkdir()
     with pytest.raises(FuzzkitError, match="Could not read"):
         FuzzkitConfig.load(as_dir)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "3.12\nRUN evil",
+        "3.12-slim",
+        "3",
+        "3.12.1.4",
+        "latest",
+        " 3.12",
+        "3.12 ",
+        "3.x",
+    ],
+)
+def test_python_version_rejects_injection_and_tags(value: str):
+    with pytest.raises(FuzzkitError, match="python must be a version"):
+        FuzzkitConfig.from_dict({**VALID, "python": value})
+
+
+def test_render_dockerfile_rejects_invalid_python_before_interpolation():
+    from fuzzkit.runner.docker import render_dockerfile
+
+    config = FuzzkitConfig.from_dict(VALID)
+    config.python = "3.12\nRUN echo pwned"
+    with pytest.raises(FuzzkitError, match="python must be a version"):
+        render_dockerfile(config)
+
+
+def test_save_is_atomic_and_leaves_no_temp_files(tmp_path: Path):
+    config = FuzzkitConfig.from_dict(VALID)
+    path = tmp_path / "fuzzkit.yaml"
+    config.save(path)
+    assert [p.name for p in tmp_path.iterdir()] == ["fuzzkit.yaml"]
+    assert FuzzkitConfig.load(path).to_dict() == config.to_dict()

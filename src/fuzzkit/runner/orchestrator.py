@@ -16,7 +16,7 @@ from typing import Callable
 from fuzzkit import __version__
 from fuzzkit.config import FuzzkitConfig
 from fuzzkit.errors import FuzzkitError
-from fuzzkit.paths import Workspace
+from fuzzkit.paths import Workspace, ensure_component
 from fuzzkit.runner.factory import create_backend
 from fuzzkit.runner.stream import (
     Backend,
@@ -91,6 +91,17 @@ def _iter_corpus_files(directory: Path) -> list[Path]:
         for p in directory.iterdir()
         if p.is_file() and not p.is_symlink() and not p.name.startswith(".")
     )
+
+
+def _remove_out_entry(path: Path) -> None:
+    """Remove a stray artifact-directory entry without following symlinks."""
+    try:
+        if path.is_symlink() or not path.is_dir():
+            path.unlink()
+        else:
+            shutil.rmtree(path)
+    except OSError:
+        pass
 
 
 def _copy_corpus(source: Path, destination: Path) -> int:
@@ -185,6 +196,7 @@ def _run_worker(
     seen_artifact_hashes: set[str] = set()
     exit_code = -1
     timed_out = False
+    last_seed = spec.seed
 
     def on_line(line: str) -> None:
         clipped = lines.append(line)
@@ -201,6 +213,7 @@ def _run_worker(
             seconds=max(1, int(remaining)),
             seed=_derive_seed(spec.seed, attempts * 7919),
         )
+        last_seed = attempt_spec.seed
         parser.start_attempt()
         try:
             result = backend.fuzz(attempt_spec, on_line)
@@ -217,11 +230,18 @@ def _run_worker(
         new_artifact = False
         artifact_hashes: set[str] = set()
         try:
-            files = sorted(spec.out_dir.iterdir())[:MAX_OUT_FILES_PER_ATTEMPT]
+            entries = sorted(spec.out_dir.iterdir())
         except OSError:
-            files = []
+            entries = []
+        files = entries[:MAX_OUT_FILES_PER_ATTEMPT]
+        # Never leave extra files/directories behind for the next attempt:
+        # they would be archived and reported as if the next attempt produced
+        # them (and can otherwise grow the directory without bound).
+        for leftover in entries[MAX_OUT_FILES_PER_ATTEMPT:]:
+            _remove_out_entry(leftover)
         for path in files:
             if not path.is_file() or path.is_symlink():
+                _remove_out_entry(path)
                 continue
             data: bytes | None = None
             if is_artifact_name(path.name):
@@ -233,10 +253,7 @@ def _run_worker(
             if data is None:
                 # Not a libFuzzer artifact (or too large): never report it as
                 # a crash and do not archive potentially huge junk files.
-                try:
-                    path.unlink()
-                except OSError:
-                    pass
+                _remove_out_entry(path)
                 continue
             hint = kind_hint_from_name(path.name)
             if hint != "slow":
@@ -255,10 +272,7 @@ def _run_worker(
             try:
                 shutil.move(str(path), str(dest))
             except OSError:
-                try:
-                    path.unlink()
-                except OSError:
-                    pass
+                _remove_out_entry(path)
         if result.timed_out:
             break
         if new_artifact:
@@ -289,7 +303,7 @@ def _run_worker(
     duration = time.monotonic() - started
     payload = {
         "worker_id": spec.worker_id,
-        "seed": spec.seed,
+        "seed": last_seed,
         "exit_code": exit_code,
         "timed_out": timed_out,
         "duration_seconds": round(duration, 2),
@@ -331,6 +345,18 @@ def run_fuzz(
                 "Run `fuzzkit init` or fix the path in fuzzkit.yaml."
             )
 
+    if time_seconds is not None and (
+        isinstance(time_seconds, bool)
+        or not isinstance(time_seconds, int)
+        or time_seconds <= 0
+    ):
+        raise FuzzkitError(f"time_seconds must be a positive integer, got {time_seconds!r}")
+    if workers is not None and (
+        isinstance(workers, bool) or not isinstance(workers, int) or workers < 1
+    ):
+        raise FuzzkitError(f"workers must be >= 1, got {workers!r}")
+    if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)):
+        raise FuzzkitError(f"seed must be an integer, got {seed!r}")
     total_seconds = time_seconds if time_seconds is not None else base_config.limits.time_seconds
     worker_count = workers if workers is not None else base_config.limits.workers
     if worker_count < 1:
@@ -345,6 +371,7 @@ def run_fuzz(
     effective.limits.time = f"{total_seconds}s"
     effective.limits.workers = worker_count
     effective.limits.seed = base_seed
+    effective.validate()
     per_target_seconds = max(1, total_seconds // len(selected))
 
     run_id = new_run_id()
@@ -385,7 +412,7 @@ def run_fuzz(
     }
     write_json(run_dir / "meta.json", meta)
 
-    backend = create_backend(workspace.root, effective, backend_name, log=log)
+    backend: Backend | None = None
     stats_targets: dict[str, dict] = {}
     raw_crashes: list[RawCrash] = []
     outcome_crashes: list[CrashRecord] = []
@@ -394,6 +421,7 @@ def run_fuzz(
     normalized_base_seed = _normalize_seed(base_seed)
 
     try:
+        backend = create_backend(workspace.root, effective, backend_name, log=log)
         backend.prepare(log)
         meta["backend"] = backend.name
         meta["image"] = backend.image_ref
@@ -467,8 +495,12 @@ def run_fuzz(
             for spec in specs:
                 for path in _iter_corpus_files(spec.corpus_dir):
                     try:
+                        if path.stat().st_size > MAX_CORPUS_FILE_BYTES:
+                            continue
                         data = path.read_bytes()
                     except OSError:
+                        continue
+                    if len(data) > MAX_CORPUS_FILE_BYTES:
                         continue
                     name = _content_name(data)
                     for dest in (run_corpus, accumulated):
@@ -541,11 +573,13 @@ def run_fuzz(
         raise
     finally:
         if executor is not None:
-            backend.stop()
+            if backend is not None:
+                backend.stop()
             executor.shutdown(wait=True, cancel_futures=True)
             executor = None
         try:
-            backend.close()
+            if backend is not None:
+                backend.close()
         finally:
             shutil.rmtree(work_root, ignore_errors=True)
 
@@ -617,6 +651,7 @@ def reproduce_crash(
     log: Log | None = None,
 ) -> ReproOutcome:
     log = log or (lambda _msg: None)
+    crash_id = ensure_component(crash_id, "crash id")
     workspace = Workspace(project_dir)
     index = CrashIndex(workspace)
     if not index.crashes:
@@ -627,20 +662,25 @@ def reproduce_crash(
     if record is not None:
         crash_dir = index.crash_dir(crash_id)
         input_path = index.input_path(crash_id)
-    else:
-        # search runs directly: index may be stale or missing
-        for run_id in reversed(workspace.list_run_ids()):
-            candidate = workspace.run_dir(run_id) / f"crash-{crash_id}"
-            if candidate.is_dir():
-                crash_dir = candidate
-                import json
+    if input_path is None or not input_path.is_file():
+        # Search runs directly when the index is stale/missing or the indexed
+        # artifact directory has been moved/deleted.
+        if crash_dir is None:
+            for run_id in reversed(workspace.list_run_ids()):
+                candidate = workspace.run_dir(run_id) / f"crash-{crash_id}"
+                if candidate.is_dir():
+                    crash_dir = candidate
+                    if record is None:
+                        import json
 
-                try:
-                    data = json.loads((candidate / "meta.json").read_text(encoding="utf-8"))
-                    record = CrashRecord.from_dict({**data, "id": crash_id})
-                except (OSError, ValueError, KeyError, TypeError):
-                    record = None
-                break
+                        try:
+                            data = json.loads(
+                                (candidate / "meta.json").read_text(encoding="utf-8")
+                            )
+                            record = CrashRecord.from_dict({**data, "id": crash_id})
+                        except (OSError, ValueError, KeyError, TypeError):
+                            record = None
+                    break
         input_candidates = [
             crash_dir / "input" if crash_dir is not None else None,
             workspace.crashes_dir / crash_id / "input",
