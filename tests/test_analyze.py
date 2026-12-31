@@ -1201,3 +1201,222 @@ def test_expected_exceptions_include_foreign_root_exception_classes(tmp_path: Pa
     # The API module reaches pkg.errors transitively and gets only the root
     # public exception class (SubError is covered by its base).
     assert by_key[("pkg.api", "parse")].expected_exceptions == ["pkg.errors:BaseError"]
+
+
+def test_discovers_http_app_targets(tmp_path: Path):
+    web = tmp_path / "web"
+    web.mkdir()
+    (web / "__init__.py").write_text("", encoding="utf-8")
+    (web / "api.py").write_text(
+        textwrap.dedent(
+            '''\
+            from fastapi import FastAPI
+            from starlette.applications import Starlette
+
+            app = FastAPI(title="demo")
+            api: Starlette = Starlette()
+
+            def helper(x: int) -> int:
+                return x + 1
+
+            def _private_app() -> None:
+                hidden = FastAPI()
+                _ = hidden
+            '''
+        ),
+        encoding="utf-8",
+    )
+    (web / "flask_app.py").write_text(
+        textwrap.dedent(
+            '''\
+            from flask import Flask as F
+
+            application = F(__name__)
+            _internal = F(__name__)
+
+            def make_app():
+                local = F(__name__)
+                return local
+            '''
+        ),
+        encoding="utf-8",
+    )
+    (web / "not_web.py").write_text(
+        "class FastAPI:\n    pass\n\napp = FastAPI()\n", encoding="utf-8"
+    )
+    candidates, _ = discover(tmp_path)
+    http = {c.entry: c for c in candidates if c.kind == "http"}
+    assert set(http) == {
+        "web.api:app",
+        "web.api:api",
+        "web.flask_app:application",
+    }
+    assert http["web.api:app"].framework == "asgi"
+    assert http["web.api:app"].mode == "http"
+    assert http["web.api:api"].framework == "asgi"
+    assert http["web.flask_app:application"].framework == "wsgi"
+    assert "FastAPI" in http["web.api:app"].reasons[0]
+    assert "Flask" in http["web.flask_app:application"].reasons[0]
+    assert "web.api:helper" in {c.entry for c in candidates}
+
+
+def test_io_detection_cycle_does_not_memoize_truncated_negative(tmp_path: Path):
+    # Definition order matters if cycle-truncated negatives are memoized:
+    # ``a`` calls ``b`` before opening a file, ``b`` calls back into ``a``.
+    (tmp_path / "mod.py").write_text(
+        textwrap.dedent(
+            '''\
+            def a(x: int) -> int:
+                b(x)
+                return len(open("f").read())
+
+            def b(x: int) -> int:
+                return a(x) + 1
+            '''
+        ),
+        encoding="utf-8",
+    )
+    candidates, excluded = discover(tmp_path, include_excluded=True)
+    assert candidates == []
+    reasons = {e.qualname: e.reason for e in excluded}
+    assert "open" in reasons["a"]
+    assert "open" in reasons["b"]
+
+
+def test_guarded_imports_are_not_used_for_foreign_exceptions(tmp_path: Path):
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "heavy.py").write_text(
+        textwrap.dedent(
+            '''\
+            import definitely_missing_dependency_xyz
+
+            class HeavyError(ValueError):
+                pass
+            '''
+        ),
+        encoding="utf-8",
+    )
+    (pkg / "mod.py").write_text(
+        textwrap.dedent(
+            '''\
+            try:
+                from .heavy import HeavyError
+            except ImportError:  # pragma: no cover
+                HeavyError = ValueError
+
+            def parse(data: bytes) -> int:
+                if not data:
+                    raise HeavyError("bad")
+                return len(data)
+            '''
+        ),
+        encoding="utf-8",
+    )
+    candidates, _ = discover(tmp_path)
+    parse = next(c for c in candidates if c.qualname == "parse")
+    assert all("heavy" not in exc for exc in parse.expected_exceptions)
+
+
+def test_unused_foreign_exceptions_are_not_swallowed(tmp_path: Path):
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "errors.py").write_text(
+        textwrap.dedent(
+            '''\
+            class InternalInvariantError(ValueError):
+                pass
+
+            class UnusedParseError(ValueError):
+                pass
+            '''
+        ),
+        encoding="utf-8",
+    )
+    (pkg / "helper.py").write_text(
+        textwrap.dedent(
+            '''\
+            from .errors import InternalInvariantError
+
+            _last = None
+
+
+            def transform(data: bytes) -> bytes:
+                global _last
+                _last = data
+                return data[::-1]
+            '''
+        ),
+        encoding="utf-8",
+    )
+    (pkg / "mod.py").write_text(
+        textwrap.dedent(
+            '''\
+            from .helper import transform
+
+
+            def parse(data: bytes) -> int:
+                return len(transform(data))
+            '''
+        ),
+        encoding="utf-8",
+    )
+    candidates, _ = discover(tmp_path)
+    parse = next(c for c in candidates if c.module == "pkg.mod" and c.qualname == "parse")
+    assert parse.expected_exceptions == []
+
+
+def test_docstring_exception_parser_stops_at_next_section(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        textwrap.dedent(
+            '''\
+            def numpy_doc(data: bytes) -> int:
+                """Parse data.
+
+                Raises
+                ------
+                ValueError
+                    when data is invalid.
+
+                Notes
+                -----
+                TypeError is raised only on internal bugs and is not documented
+                as part of the input contract.
+                """
+                return len(data)
+
+            def numpy_colon(data: bytes) -> int:
+                """Parse data.
+
+                Raises:
+                ------
+                OverflowError
+                    when data is too large.
+                """
+                return len(data)
+            '''
+        ),
+        encoding="utf-8",
+    )
+    by_qual = {c.qualname: c for c in discover(tmp_path)[0]}
+    assert by_qual["numpy_doc"].expected_exceptions == ["builtins.ValueError"]
+    assert by_qual["numpy_colon"].expected_exceptions == ["builtins.OverflowError"]
+
+
+def test_codec_parameter_gets_expected_encoding_errors(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        textwrap.dedent(
+            '''\
+            def decode(raw: bytes, encoding: str = "utf-8") -> str:
+                return raw.decode(encoding + "\\x00")
+            '''
+        ),
+        encoding="utf-8",
+    )
+    candidate = discover(tmp_path)[0][0]
+    assert candidate.expected_exceptions == [
+        "builtins.LookupError",
+        "builtins.ValueError",
+    ]

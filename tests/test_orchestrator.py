@@ -705,3 +705,37 @@ def test_reproduce_crash_rejects_unsafe_crash_id(tmp_path: Path, monkeypatch):
     _fake_backend(monkeypatch, project)
     with pytest.raises(FuzzkitError, match="Unsafe crash id"):
         orchestrator.reproduce_crash(project, "../outside", backend_name="fake")
+
+
+def test_run_fuzz_keeps_artifact_when_junk_sorts_before_it(tmp_path: Path, monkeypatch):
+    project = tmp_path / "proj"
+    write_fake_project(project, workers=1, seed=3, time="10s")
+    backend = _fake_backend(monkeypatch, project)
+    backend.repro_handler = crashing_repro_handler(project)
+    monkeypatch.setattr(orchestrator, "MAX_OUT_FILES_PER_ATTEMPT", 1)
+    state = {"attempts": 0}
+
+    def fuzz(spec, on_line):
+        state["attempts"] += 1
+        out = Path(spec.out_dir)
+        if state["attempts"] == 1:
+            (out / "aaa-junk").write_bytes(b"junk")
+            (out / "crash-keep").write_bytes(b"keep\xff")
+            return ExecResult(
+                exit_code=77,
+                output="SUMMARY: libFuzzer: fuzz target exited",
+                duration=0.01,
+            )
+        assert not (out / "aaa-junk").exists()
+        assert not (out / "crash-keep").exists()
+        return ExecResult(exit_code=0, output="Done 0 runs in 0 second(s)", duration=0.01)
+
+    backend.fuzz_handler = fuzz
+    outcome = orchestrator.run_fuzz(
+        project, time_seconds=10, workers=1, seed=3, backend_name="fake", minimize=False
+    )
+    archived = sorted(
+        p.name for p in (outcome.run_dir / "raw" / "decode").glob("worker-0-a1-*")
+    )
+    assert archived == ["worker-0-a1-crash-keep"]
+    assert outcome.stats["targets"]["decode"]["raw_crashes"] == 1

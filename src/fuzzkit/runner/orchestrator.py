@@ -233,12 +233,17 @@ def _run_worker(
             entries = sorted(spec.out_dir.iterdir())
         except OSError:
             entries = []
-        files = entries[:MAX_OUT_FILES_PER_ATTEMPT]
+        # Keep crash artifacts even if non-artifact junk sorts before them:
+        # remove non-artifacts first, then apply the cap to real artifacts.
+        artifacts = [path for path in entries if is_artifact_name(path.name)]
+        for leftover in (path for path in entries if not is_artifact_name(path.name)):
+            _remove_out_entry(leftover)
         # Never leave extra files/directories behind for the next attempt:
         # they would be archived and reported as if the next attempt produced
         # them (and can otherwise grow the directory without bound).
-        for leftover in entries[MAX_OUT_FILES_PER_ATTEMPT:]:
+        for leftover in artifacts[MAX_OUT_FILES_PER_ATTEMPT:]:
             _remove_out_entry(leftover)
+        files = artifacts[:MAX_OUT_FILES_PER_ATTEMPT]
         for path in files:
             if not path.is_file() or path.is_symlink():
                 _remove_out_entry(path)

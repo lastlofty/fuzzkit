@@ -186,6 +186,10 @@ def _relevance(candidate: Candidate, fixture: _Fixture) -> int:
 
 def seed_items(root: Path, candidate: Candidate) -> list[tuple[str, bytes]]:
     """Return ``(file_name, content)`` seed pairs for one target."""
+    if candidate.kind == "http":
+        # HTTP harnesses synthesize a structured request from fuzzer bytes;
+        # raw document fixtures are not meaningful starting points.
+        return []
     root = Path(root).resolve()
     items: list[tuple[str, bytes]] = []
     seen: set[str] = set()

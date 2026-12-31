@@ -21,8 +21,11 @@ def test_single_bytes_harness(sample_project: Path):
     assert (
         "    try:\n        result = _fuzzkit_target(arg0)\n"
         "        if isinstance(result, _fuzzkit_abc.Iterator):\n"
+        "            _fuzzkit_items = 0\n"
         "            for _fuzzkit_item in result:\n"
-        "                pass\n"
+        "                _fuzzkit_items += 1\n"
+        "                if _fuzzkit_items >= 256:\n"
+        "                    break\n"
         "    except _FuzzkitExpectedExceptions:"
     ) in source
     assert "_fuzzkit_atheris.Setup(_fuzzkit_sys.argv, TestOneInput)" in source
@@ -52,8 +55,11 @@ def test_integer_harness_with_module_exceptions(sample_project: Path):
     assert (
         "    try:\n        result = _fuzzkit_target(arg0)\n"
         "        if isinstance(result, _fuzzkit_abc.Iterator):\n"
+        "            _fuzzkit_items = 0\n"
         "            for _fuzzkit_item in result:\n"
-        "                pass\n"
+        "                _fuzzkit_items += 1\n"
+        "                if _fuzzkit_items >= 256:\n"
+        "                    break\n"
         "    except _FuzzkitExpectedExceptions:"
     ) in source
     compile(source, "harness.py", "exec")
@@ -247,8 +253,13 @@ def test_async_harness_keeps_expected_exceptions(tmp_path: Path):
     assert (
         "    try:\n        result = _fuzzkit_asyncio.run(_fuzzkit_target(arg0))\n"
         "        if isinstance(result, _fuzzkit_abc.Iterator):\n"
+        "            _fuzzkit_items = 0\n"
         "            for _fuzzkit_item in result:\n"
-        "                pass\n"
+        "                _fuzzkit_items += 1\n"
+        "                if _fuzzkit_items >= 256:\n"
+        "                    break\n"
+        "        if isinstance(result, _fuzzkit_abc.AsyncIterator):\n"
+        "            _fuzzkit_asyncio.run(_fuzzkit_drain_async(result))\n"
         "    except _FuzzkitExpectedExceptions:"
     ) in source
     compile(source, "harness.py", "exec")
@@ -658,3 +669,250 @@ def test_harness_imports_foreign_expected_exceptions(tmp_path: Path, monkeypatch
     namespace["TestOneInput"](b"abc")
     for name in ("extpkg", "extpkg.errors", "extpkg.impl", "extpkg.api"):
         monkeypatch.delitem(sys.modules, name, raising=False)
+
+
+def test_harness_bounds_infinite_iterator_and_drains_async_iterator(
+    tmp_path: Path, monkeypatch
+):
+    import contextlib
+    import sys
+    import types
+
+    (tmp_path / "iter_bound_mod.py").write_text(
+        textwrap.dedent(
+            '''\
+            seen = []
+            last = None
+
+
+            class Counter:
+                def __init__(self) -> None:
+                    self.n = 0
+
+                def __iter__(self):
+                    return self
+
+                def __next__(self) -> int:
+                    self.n += 1
+                    return self.n
+
+
+            def infinite(data: bytes) -> object:
+                global last
+                last = Counter()
+                return last
+
+
+            async def _agen():
+                value = 0
+                while True:
+                    value += 1
+                    seen.append(value)
+                    yield value
+
+
+            async def stream(data: bytes) -> object:
+                return _agen()
+            '''
+        ),
+        encoding="utf-8",
+    )
+    fake_atheris = types.ModuleType("atheris")
+    fake_atheris.instrument_imports = contextlib.nullcontext  # type: ignore[attr-defined]
+    fake_atheris.FuzzedDataProvider = lambda data: data  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "atheris", fake_atheris)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    candidates = _by_name(tmp_path)
+    assert candidates["infinite"].is_async is False
+    assert candidates["stream"].is_async is True
+
+    source = generate_harness(candidates["infinite"])
+    assert "_fuzzkit_items >= 256" in source
+    namespace: dict = {"__name__": "iter_bound_harness_under_test"}
+    monkeypatch.delitem(sys.modules, "iter_bound_mod", raising=False)
+    exec(compile(source, "harness.py", "exec"), namespace)
+    namespace["TestOneInput"](b"x")
+    module = sys.modules["iter_bound_mod"]
+    assert module.last.n == 256  # type: ignore[attr-defined]
+
+    source = generate_harness(candidates["stream"])
+    assert "async def _fuzzkit_drain_async(iterator):" in source
+    assert "isinstance(result, _fuzzkit_abc.AsyncIterator)" in source
+    assert "_fuzzkit_asyncio.run(_fuzzkit_drain_async(result))" in source
+    namespace = {"__name__": "async_iter_harness_under_test"}
+    monkeypatch.delitem(sys.modules, "iter_bound_mod", raising=False)
+    exec(compile(source, "harness.py", "exec"), namespace)
+    namespace["TestOneInput"](b"x")
+    module = sys.modules["iter_bound_mod"]
+    assert max(module.seen) == 256  # type: ignore[attr-defined]
+
+
+def test_nonneg_name_hints_match_whole_tokens(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        textwrap.dedent(
+            '''\
+            def parse(report: int, purpose: int, start_pos: int, min_len: int) -> int:
+                return report + purpose + start_pos + min_len
+            '''
+        ),
+        encoding="utf-8",
+    )
+    source = generate_harness(_by_name(tmp_path)["parse"])
+    assert "    arg0 = fdp.ConsumeInt(1)" in source  # report: not "port"
+    assert "    arg1 = fdp.ConsumeInt(1)" in source  # purpose: not "pos"
+    assert "    arg2 = fdp.ConsumeIntInRange(0, 16)" in source  # start_pos
+    assert "    arg3 = fdp.ConsumeIntInRange(0, 16)" in source  # min_len
+    compile(source, "harness.py", "exec")
+
+
+def test_negative_unary_default_overrides_name_hint(tmp_path: Path):
+    (tmp_path / "mod.py").write_text(
+        "def parse(data: bytes, offset: int = -1) -> int:\n"
+        "    return len(data) + offset\n",
+        encoding="utf-8",
+    )
+    source = generate_harness(_by_name(tmp_path)["parse"])
+    assert "    arg1 = fdp.ConsumeInt(1)" in source
+    assert "ConsumeIntInRange(0, 16)" not in source
+
+
+def _fake_atheris_for_http(monkeypatch, tmp_path: Path):
+    import contextlib
+    import sys
+    import types
+
+    class FakeFDP:
+        def __init__(self, data: bytes) -> None:
+            self.data = data
+
+        def ConsumeIntInRange(self, low: int, high: int) -> int:
+            return low
+
+        def ConsumeBool(self) -> bool:
+            return False
+
+        def ConsumeUnicodeNoSurrogates(self, size: int) -> str:
+            return "x"
+
+        def ConsumeBytes(self, size: int) -> bytes:
+            return self.data
+
+    fake_atheris = types.ModuleType("atheris")
+    fake_atheris.instrument_imports = contextlib.nullcontext  # type: ignore[attr-defined]
+    fake_atheris.FuzzedDataProvider = FakeFDP  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "atheris", fake_atheris)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    return sys, types
+
+
+def test_http_asgi_harness_invokes_app_and_propagates_errors(tmp_path: Path, monkeypatch):
+    import pytest
+
+    sys, types = _fake_atheris_for_http(monkeypatch, tmp_path)
+
+    class FakeFastAPI:
+        def __init__(self, *args, **kwargs):
+            self.requests = []
+            self.fail = False
+
+        async def __call__(self, scope, receive, send):
+            body = b""
+            while True:
+                message = await receive()
+                if message["type"] == "http.request":
+                    body += message.get("body", b"")
+                    if not message.get("more_body", False):
+                        break
+            self.requests.append((scope, body))
+            if self.fail:
+                raise RuntimeError("view bug")
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok"})
+
+    stub = types.ModuleType("fastapi")
+    stub.FastAPI = FakeFastAPI  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "fastapi", stub)
+    (tmp_path / "asgi_web.py").write_text(
+        "from fastapi import FastAPI\n\napp = FastAPI()\n", encoding="utf-8"
+    )
+
+    candidates, _ = discover(tmp_path)
+    app = next(c for c in candidates if c.kind == "http")
+    source = generate_harness(app)
+    assert "import asyncio as _fuzzkit_asyncio" in source
+    assert "async def _fuzzkit_call_asgi(" in source
+    assert "from asgi_web import app as _fuzzkit_target" in source
+    compile(source, "harness.py", "exec")
+
+    sys.modules.pop("asgi_web", None)
+    namespace: dict = {"__name__": "asgi_harness_under_test"}
+    exec(compile(source, "harness.py", "exec"), namespace)
+    namespace["TestOneInput"](b"POSTDATA")
+    module = sys.modules["asgi_web"]
+    assert len(module.app.requests) == 1
+    scope, body = module.app.requests[0]
+    assert scope["type"] == "http"
+    assert scope["method"] == "GET"
+    assert scope["path"] == "/"
+    assert scope["query_string"] == b""
+    assert scope["app"] is module.app
+    assert body == b"POSTDATA"
+
+    module.app.fail = True
+    with pytest.raises(RuntimeError, match="view bug"):
+        namespace["TestOneInput"](b"x")
+    sys.modules.pop("asgi_web", None)
+
+
+def test_http_wsgi_harness_invokes_app_and_propagates_errors(tmp_path: Path, monkeypatch):
+    import pytest
+
+    sys, types = _fake_atheris_for_http(monkeypatch, tmp_path)
+
+    class FakeFlask:
+        def __init__(self, *args, **kwargs):
+            self.config = {}
+            self.requests = []
+            self.fail = False
+
+        def __call__(self, environ, start_response):
+            self.requests.append(environ)
+            if self.fail:
+                raise RuntimeError("view bug")
+            self.body = environ["wsgi.input"].read()
+            start_response("200 OK", [("Content-Type", "text/plain")])
+            return [self.body]
+
+    stub = types.ModuleType("flask")
+    stub.Flask = FakeFlask  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "flask", stub)
+    (tmp_path / "wsgi_web.py").write_text(
+        "from flask import Flask\n\napplication = Flask(__name__)\n", encoding="utf-8"
+    )
+
+    candidates, _ = discover(tmp_path)
+    app = next(c for c in candidates if c.kind == "http")
+    source = generate_harness(app)
+    assert "import io as _fuzzkit_io" in source
+    assert "def _fuzzkit_call_wsgi(" in source
+    assert "from wsgi_web import application as _fuzzkit_target" in source
+    compile(source, "harness.py", "exec")
+
+    sys.modules.pop("wsgi_web", None)
+    namespace: dict = {"__name__": "wsgi_harness_under_test"}
+    exec(compile(source, "harness.py", "exec"), namespace)
+    module = sys.modules["wsgi_web"]
+    assert module.application.config["PROPAGATE_EXCEPTIONS"] is True
+    namespace["TestOneInput"](b"BODYDATA")
+    assert len(module.application.requests) == 1
+    environ = module.application.requests[0]
+    assert environ["REQUEST_METHOD"] == "GET"
+    assert environ["PATH_INFO"] == "/"
+    assert environ["QUERY_STRING"] == ""
+    assert environ["CONTENT_LENGTH"] == "8"
+    assert module.application.body == b"BODYDATA"
+
+    module.application.fail = True
+    with pytest.raises(RuntimeError, match="view bug"):
+        namespace["TestOneInput"](b"x")
+    sys.modules.pop("wsgi_web", None)

@@ -26,8 +26,11 @@ def TestOneInput(data: bytes) -> None:
     try:
         result = _fuzzkit_target(arg0)
         if isinstance(result, _fuzzkit_abc.Iterator):
+            _fuzzkit_items = 0
             for _fuzzkit_item in result:
-                pass
+                _fuzzkit_items += 1
+                if _fuzzkit_items >= 256:
+                    break
     except _FuzzkitExpectedExceptions:
         # Expected validation error, not a crash.
         pass

@@ -180,3 +180,15 @@ def test_seed_literals_ignore_symlinked_test_files(tmp_path: Path):
         assert all(data != b"host-only-literal" for _, data in items)
     finally:
         outside.unlink(missing_ok=True)
+
+
+def test_seed_items_skips_http_candidates(tmp_path: Path):
+    (tmp_path / "web.py").write_text(
+        "from fastapi import FastAPI\n\napp = FastAPI()\n", encoding="utf-8"
+    )
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "fixtures").mkdir()
+    (tests / "fixtures" / "payload.json").write_bytes(b'{"a": 1}')
+    candidate = next(c for c in discover(tmp_path)[0] if c.kind == "http")
+    assert seed_items(tmp_path, candidate) == []

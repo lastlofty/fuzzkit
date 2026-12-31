@@ -415,6 +415,8 @@ class Candidate:
     file_size: int = 0
     docstring: str | None = None
     is_async: bool = False
+    kind: str = "function"  # "function" | "http"
+    framework: str | None = None  # "asgi" | "wsgi" for HTTP targets
     # True when a positional parameter was left at its default and later
     # parameters must therefore be passed by keyword to avoid shifting slots.
     needs_keywords: bool = False
@@ -458,6 +460,8 @@ class Candidate:
             "branches": self.branches,
             "reasons": list(self.reasons),
             "is_async": self.is_async,
+            "kind": self.kind,
+            "framework": self.framework,
         }
 
 
@@ -966,6 +970,7 @@ class _IOAnalyzer:
                             )
         self._memo: dict[tuple[str, str], str | None] = {}
         self._active: set[tuple[str, str]] = set()
+        self._cycle_hit = False
 
     def find_in_function(
         self,
@@ -980,7 +985,14 @@ class _IOAnalyzer:
         if module is not None and key in self._memo:
             return self._memo[key]
         if key in self._active:
+            # A cycle was cut short; ancestors must not memoize a ``None``
+            # result computed from this incomplete traversal (the cycle may
+            # hide an IO call reachable through the other entry point).
+            self._cycle_hit = True
             return None
+        top_level = not self._active
+        if top_level:
+            self._cycle_hit = False
         self._active.add(key)
         try:
             pm = self._modules.get(module or "")
@@ -996,7 +1008,9 @@ class _IOAnalyzer:
             )
         finally:
             self._active.discard(key)
-        if module is not None:
+        if module is not None and (result is not None or not self._cycle_hit):
+            # Positive results are always valid; negative results are only
+            # memoized when the traversal did not hit a cycle.
             self._memo[key] = result
         return result
 
@@ -1172,34 +1186,47 @@ def _raised_builtin_exceptions(
     return found
 
 
+def _is_underline(text: str) -> bool:
+    return len(text) >= 3 and set(text) <= set("=-~^\"'`#*+_:.")
+
+
 def _documented_exception_names(doc: str) -> list[str]:
     """Exception names from Sphinx, Google and NumPy docstring sections."""
     names: list[str] = []
     lines = doc.splitlines()
     for index, line in enumerate(lines):
         stripped = line.strip()
-        match = re.match(r":raises?\s+([A-Za-z_][\w.]*)\s*:", stripped)
+        match = re.match(r":raises?\s+([^:]+):", stripped)
         if match:
-            names.append(match.group(1))
+            for item in match.group(1).split(","):
+                name = item.strip().split()[0] if item.strip() else ""
+                if re.fullmatch(r"[A-Za-z_][\w.]*", name):
+                    names.append(name)
             continue
-        heading = stripped.rstrip(":").lower()
-        if heading != "raises":
+        if stripped.rstrip(":").lower() != "raises":
             continue
         base_indent = len(line) - len(line.lstrip())
         next_line = lines[index + 1].strip() if index + 1 < len(lines) else ""
-        if stripped.lower() == "raises" and next_line and set(next_line) <= {"-"}:
+        if _is_underline(next_line):
             # NumPy style: ``Raises`` / ``------`` / ``ValueError`` entries.
-            for entry in lines[index + 2 :]:
+            for pos in range(index + 2, len(lines)):
+                entry = lines[pos]
                 if not entry.strip():
                     continue
                 indent = len(entry) - len(entry.lstrip())
                 if indent < base_indent:
                     break
                 if indent == base_indent:
+                    following = (
+                        lines[pos + 1].strip() if pos + 1 < len(lines) else ""
+                    )
+                    if _is_underline(following):
+                        # Next section heading (e.g. ``Notes`` / ``-----``).
+                        break
                     item = re.match(r"([A-Za-z_][\w.]*)", entry.strip())
                     if item:
                         names.append(item.group(1))
-        else:
+        elif stripped.lower() == "raises:":
             # Google style: ``Raises:`` followed by indented ``Name: reason``.
             entry_indent: int | None = None
             for entry in lines[index + 1 :]:
@@ -1389,14 +1416,27 @@ def _class_is_instantiable(
     return True, ""
 
 
+def _literal_int(node: ast.expr) -> int | None:
+    """Return the integer value of a literal (including unary +/-)."""
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, int) and not isinstance(node.value, bool):
+            return node.value
+        return None
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        inner = _literal_int(node.operand)
+        if inner is None:
+            return None
+        return -inner if isinstance(node.op, ast.USub) else inner
+    return None
+
+
 def _default_nonneg(node: ast.expr | None) -> bool | None:
     """Whether a literal default value is a non-negative int/sequence of ints."""
     if node is None:
         return None
-    if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(
-        node.value, bool
-    ):
-        return node.value >= 0
+    literal = _literal_int(node)
+    if literal is not None:
+        return literal >= 0
     if isinstance(node, (ast.Tuple, ast.List)) and node.elts:
         flags = [_default_nonneg(item) for item in node.elts]
         if any(flag is False for flag in flags):
@@ -1554,6 +1594,17 @@ def _analyze_function(
         # UTF-8; invalid sequences raising UnicodeDecodeError/UnicodeEncodeError
         # are expected validation errors rather than crashes.
         for name in ("UnicodeDecodeError", "UnicodeEncodeError"):
+            marker = f"builtins.{name}"
+            if marker not in expected_exceptions:
+                expected_exceptions.append(marker)
+    if any(
+        any(hint in p.name.lower() for hint in ("encoding", "codec", "charset"))
+        for p in params
+    ):
+        # APIs that accept a codec/encoding name validate it at runtime: fuzzed
+        # names legitimately raise LookupError (unknown encoding) or ValueError
+        # (e.g. "embedded null character") instead of indicating a library bug.
+        for name in ("LookupError", "ValueError"):
             marker = f"builtins.{name}"
             if marker not in expected_exceptions:
                 expected_exceptions.append(marker)
@@ -1768,38 +1819,86 @@ def _project_bases(qname: str, raw_bases: dict) -> list[str]:
 
 
 def _module_dependencies(pm: _ParsedModule, project_modules: set[str]) -> set[str]:
+    """Project modules imported unconditionally at the top level of *pm*.
+
+    Imports inside ``try``/``if`` blocks (optional dependencies, TYPE_CHECKING
+    blocks) are deliberately ignored: importing them from a generated harness
+    could fail even though the project handles the absence gracefully.
+    """
+    package_parts: list[str] = []
+    if pm.module:
+        parts = pm.module.split(".")
+        package_parts = parts if pm.path.name == "__init__.py" else parts[:-1]
     deps: set[str] = set()
-    for node in _own_nodes(pm.tree.body):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name in project_modules:
-                    deps.add(alias.name)
-    for canonical in pm.aliases.values():
-        parts = canonical.split(".")
-        for index in range(len(parts), 0, -1):
-            prefix = ".".join(parts[:index])
-            if prefix in project_modules:
-                deps.add(prefix)
-                break
+    for stmt in pm.tree.body:
+        names: list[str] = []
+        if isinstance(stmt, ast.Import):
+            names = [alias.name for alias in stmt.names]
+        elif isinstance(stmt, ast.ImportFrom):
+            if stmt.level:
+                if stmt.level > len(package_parts):
+                    continue
+                base_parts = package_parts[: len(package_parts) - (stmt.level - 1)]
+                if stmt.module:
+                    base_parts = base_parts + stmt.module.split(".")
+                base = ".".join(base_parts)
+            else:
+                base = stmt.module or ""
+            names = [
+                f"{base}.{alias.name}" if base else alias.name
+                for alias in stmt.names
+                if alias.name != "*"
+            ]
+        else:
+            continue
+        for target in names:
+            target_parts = target.split(".")
+            for index in range(len(target_parts), 0, -1):
+                prefix = ".".join(target_parts[:index])
+                if prefix in project_modules:
+                    deps.add(prefix)
+                    break
     deps.discard(pm.module)
     return deps
+
+
+def _referenced_exception_qnames(
+    pm: _ParsedModule, class_keys: set[str], is_exception
+) -> set[str]:
+    """Project exception classes named anywhere in *pm* (raises, args, bases)."""
+    referenced: set[str] = set()
+    for node in ast.walk(pm.tree):
+        qname: str | None = None
+        if isinstance(node, ast.Name):
+            qname = pm.aliases.get(node.id)
+            if qname is None:
+                local = f"{pm.module}.{node.id}"
+                if local in class_keys:
+                    qname = local
+        elif isinstance(node, ast.Attribute):
+            qname = _resolve_dotted(node, pm.aliases)
+        if qname in class_keys and is_exception(qname):
+            referenced.add(qname)
+    return referenced
 
 
 def _foreign_exception_classes(
     pm: _ParsedModule,
     modules_by_name: dict[str, _ParsedModule],
     reachable: set[str],
+    referenced: set[str],
     raw_bases: dict,
     class_keys: set[str],
     is_exception,
     local_names: list[str],
 ) -> list[str]:
-    """Root exception classes from modules imported (transitively) by *pm*.
+    """Referenced exception classes from modules imported (transitively) by *pm*.
 
     A parser often raises exception classes defined in another module of the
-    same project.  Importing the public root classes of reachable modules lets
-    the harness treat those documented/domain errors as expected validation
-    errors.  Local exceptions already listed in *local_names* are skipped.
+    same project.  Importing the public exception classes that the reachable
+    modules actually reference (and that are not already covered locally) lets
+    the harness treat those domain errors as expected validation errors
+    without swallowing unrelated exception types from the project.
     """
     covered: set[str] = set()
     for name in local_names:
@@ -1823,15 +1922,83 @@ def _foreign_exception_classes(
                 and is_exception(f"{other.module}.{stmt.name}")
             ):
                 public_classes[f"{other.module}.{stmt.name}"] = (other.module, stmt.name)
+    candidates = {
+        qname
+        for qname in public_classes
+        if qname in referenced and qname not in covered
+    }
     result: list[str] = []
-    for qname, (module_name, name) in public_classes.items():
-        if qname in covered:
-            continue
+    for qname in sorted(candidates):
         bases = _project_bases(qname, raw_bases)
-        if any(base in public_classes for base in bases):
-            continue  # covered by its public base class
+        if any(base in candidates for base in bases):
+            continue  # covered by its included base class
+        module_name, name = public_classes[qname]
         result.append(f"{module_name}:{name}")
     return result
+
+
+# Framework application objects worth fuzzing at the HTTP layer.  Only
+# frameworks whose WSGI/ASGI protocol is handled directly by the generated
+# harness are listed here; the analyzer never imports the framework.
+_HTTP_APP_CONSTRUCTORS = {
+    "fastapi.FastAPI": "asgi",
+    "fastapi.applications.FastAPI": "asgi",
+    "starlette.applications.Starlette": "asgi",
+    "flask.Flask": "wsgi",
+    "flask.app.Flask": "wsgi",
+}
+_HTTP_FRAMEWORK_LABELS = {
+    "fastapi.FastAPI": "FastAPI",
+    "fastapi.applications.FastAPI": "FastAPI",
+    "starlette.applications.Starlette": "Starlette",
+    "flask.Flask": "Flask",
+    "flask.app.Flask": "Flask",
+}
+
+
+def _http_app_candidates(pm: _ParsedModule) -> list[Candidate]:
+    """Find module-level ``app = FastAPI()`` / ``Flask(__name__)`` objects."""
+    found: list[Candidate] = []
+    for stmt in _own_nodes(pm.tree.body):
+        value: ast.expr | None
+        if isinstance(stmt, ast.Assign):
+            targets = [t for t in stmt.targets if isinstance(t, ast.Name)]
+            value = stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            targets = [stmt.target]
+            value = stmt.value
+        else:
+            continue
+        if not targets or not isinstance(value, ast.Call):
+            continue
+        canonical = _resolve_dotted(value.func, pm.aliases)
+        framework = _HTTP_APP_CONSTRUCTORS.get(canonical or "")
+        if framework is None or canonical is None:
+            continue
+        label = _HTTP_FRAMEWORK_LABELS.get(canonical, canonical)
+        for target in targets:
+            if target.id.startswith("_"):
+                continue
+            found.append(
+                Candidate(
+                    name=f"http-{target.id}",
+                    qualname=target.id,
+                    module=pm.module,
+                    file=pm.file_rel,
+                    lineno=stmt.lineno,
+                    params=[],
+                    mode="http",
+                    score=95.0,
+                    reasons=[
+                        f"top-level {label} application",
+                        f"HTTP {framework.upper()} request fuzzing",
+                    ],
+                    file_size=pm.file_size,
+                    kind="http",
+                    framework=framework,
+                )
+            )
+    return found
 
 
 def discover(
@@ -1851,6 +2018,7 @@ def discover(
     project_modules = set(modules_by_name)
     deps = {pm.module: _module_dependencies(pm, project_modules) for pm in modules}
     reachable_cache: dict[str, set[str]] = {}
+    referenced_cache: dict[str, set[str]] = {}
 
     def reachable_from(module_name: str) -> set[str]:
         if module_name in reachable_cache:
@@ -1865,6 +2033,16 @@ def discover(
             stack.extend(deps.get(current, ()))
         reachable_cache[module_name] = seen
         return seen
+
+    def referenced_from(module_name: str) -> set[str]:
+        if module_name not in referenced_cache:
+            target = modules_by_name.get(module_name)
+            referenced_cache[module_name] = (
+                _referenced_exception_qnames(target, class_keys, is_exception)
+                if target is not None
+                else set()
+            )
+        return referenced_cache[module_name]
     candidates: list[Candidate] = []
     excluded: list[Excluded] = []
     seen_keys: set[tuple[str, str]] = set()
@@ -1872,11 +2050,16 @@ def discover(
     for pm in modules:
         all_names = _collect_all(pm.tree)
         exceptions = _exception_classes(pm, class_keys, is_exception)
+        reachable_modules = reachable_from(pm.module)
+        referenced_exceptions = set(referenced_from(pm.module))
+        for reachable_module in reachable_modules:
+            referenced_exceptions |= referenced_from(reachable_module)
         exceptions.extend(
             _foreign_exception_classes(
                 pm,
                 modules_by_name,
-                reachable_from(pm.module),
+                reachable_modules,
+                referenced_exceptions,
                 raw_bases,
                 class_keys,
                 is_exception,
@@ -1937,6 +2120,12 @@ def discover(
                 for item in stmt.body:
                     if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name != "__init__":
                         consider(item, class_name=stmt.name, class_node=stmt)
+
+        for http_candidate in _http_app_candidates(pm):
+            key = (http_candidate.module, http_candidate.qualname)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                candidates.append(http_candidate)
 
     candidates.sort(key=lambda c: (-c.score, c.module, c.qualname))
     excluded.sort(key=lambda e: (e.module, e.qualname))
